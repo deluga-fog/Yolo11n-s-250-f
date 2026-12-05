@@ -36,7 +36,11 @@ model.train(
 )
 
 best = f"runs/{args.name}/weights/best.pt"
+from pathlib import Path
+save_dir = Path(model.trainer.save_dir)
+best = save_dir / "weights" / "best.pt"
+Path("last_run.txt").write_text(str(best), encoding="utf-8")
 print("\n=== Валидация best.pt (float32) ===")
-YOLO(best).val(data=args.data)
+YOLO(str(best)).val(data=args.data)
 print(f"\nГотово. Веса: {best}")
-print(f"Следующий шаг: python export_int8.py --model {best} --data {args.data}")
+print(f"Следующий шаг: python export_int8.py --model \"{best}\" --data {args.data}")

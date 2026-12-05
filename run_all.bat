@@ -29,9 +29,10 @@ echo [4/5] Training...
 %PY% train.py --data dataset_v2/data.yaml || goto fail
 
 echo [5/5] Exporting int8...
-%PY% export_int8.py --model runs/cs_v2/weights/best.pt --data dataset_v2/data.yaml || goto fail
+set /p BEST=<last_run.txt
+%PY% export_int8.py --model "%BEST%" --data dataset_v2/data.yaml || goto fail
 
-echo DONE. Model: %WORK%\runs\cs_v2\weights
+echo DONE. Model: %BEST%
 goto end
 :fail
 echo FAILED - see errors above
