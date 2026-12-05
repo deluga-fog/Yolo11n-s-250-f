@@ -1,5 +1,7 @@
 @echo off
 setlocal
+set PY=D:\AI\python\python.exe
+if not exist "%PY%" set PY=python
 cd /d "%USERPROFILE%\Desktop"
 
 echo [1/5] Downloading scripts...
@@ -9,16 +11,16 @@ if not exist yolo ren "Yolo11n-s-250-f-arena-c5727afa-yolo11n-s-250-f" yolo
 cd yolo || goto fail
 
 echo [2/5] Installing packages...
-python -m pip install -r requirements.txt || goto fail
+"%PY%" -m pip install -r requirements.txt || goto fail
 
 echo [3/5] Building dataset...
-python prepare_dataset.py "C:\Users\Timur\Desktop\clean_photos" dataset_v2 35 || goto fail
+"%PY%" prepare_dataset.py "C:\Users\Timur\Desktop\clean_photos" dataset_v2 35 || goto fail
 
 echo [4/5] Training, 10-30 min...
-python train.py --data dataset_v2/data.yaml || goto fail
+"%PY%" train.py --data dataset_v2/data.yaml || goto fail
 
 echo [5/5] Exporting int8...
-python export_int8.py --model runs/cs_v2/weights/best.pt --data dataset_v2/data.yaml || goto fail
+"%PY%" export_int8.py --model runs/cs_v2/weights/best.pt --data dataset_v2/data.yaml || goto fail
 
 echo DONE. Model: %CD%\runs\cs_v2\weights
 goto end
