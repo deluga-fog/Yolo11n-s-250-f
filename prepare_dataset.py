@@ -23,6 +23,13 @@ OUT = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else Path("dataset_v2").r
 VAL_COUNT = int(sys.argv[3]) if len(sys.argv) > 3 else 35
 if SRC is None or not SRC.is_dir():
     sys.exit('Укажи папку с фото: python prepare_dataset.py "C:\\...\\clean_photos" dataset_v2 35')
+if OUT == SRC or OUT in SRC.parents or SRC in OUT.parents:
+    sys.exit("Ошибка: OUT не должен совпадать с SRC или вкладываться в неё")
+
+# автоочистка результата прошлого запуска (только если это похоже на наш датасет)
+if OUT.exists() and ((OUT / "images").exists() or (OUT / "data.yaml").exists()):
+    print("очищаю старый", OUT)
+    shutil.rmtree(OUT)
 
 IMG_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 NAMES = ["Terrorist", "Counter-Terrorist", "Terrorist Head", "Counter-Terrorist Head"]

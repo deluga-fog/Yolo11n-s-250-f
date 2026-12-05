@@ -10,9 +10,11 @@ set PIP_CACHE_DIR=%WORK%\pip-cache
 set PY=python
 
 echo [1/5] Downloading scripts...
+if exist repo rmdir /s /q repo
+if exist "Yolo11n-s-250-f-arena-c5727afa-yolo11n-s-250-f" rmdir /s /q "Yolo11n-s-250-f-arena-c5727afa-yolo11n-s-250-f"
 curl -L -o repo.zip "https://github.com/deluga-fog/Yolo11n-s-250-f/archive/refs/heads/arena/c5727afa-yolo11n-s-250-f.zip" || goto fail
 tar -xf repo.zip || goto fail
-if not exist repo ren "Yolo11n-s-250-f-arena-c5727afa-yolo11n-s-250-f" repo
+ren "Yolo11n-s-250-f-arena-c5727afa-yolo11n-s-250-f" repo || goto fail
 copy /y repo\*.py . >nul || goto fail
 copy /y repo\requirements.txt . >nul || goto fail
 
