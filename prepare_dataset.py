@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Сборка датасета из папки clean_photos (разметка LabelMe .json рядом с фото).
+"""Сборка датасета из папки clean_photos (разметка LabelMe .json).
 
 Что делает:
-  - читает разметку: .json (LabelMe) рядом с фото, запасной вариант - YOLO .txt
-  - фото БЕЗ разметки пропускает (перечисляет в отчёте) - в датасет не попадают
+  - разметку ищет так: .json рядом с фото -> любой .json с тем же именем внутри SRC -> YOLO .txt рядом
+  - фото БЕЗ разметки пропускает (перечисляет в отчёте)
   - старые кадры (video_1_Record_2026-06-15_*) -> train
-  - новые РАЗМЕЧЕННЫЕ фото -> train, кроме последних VAL_COUNT -> val (честная проверка)
-  - пишет data.yaml с АБСОЛЮТНЫМ путём и печатает статистику
+  - новые размеченные -> train, последние VAL_COUNT -> val
+  - если новых размеченных нет: val = 20% старых (метрики завышены, но пайплайн работает)
+  - пишет data.yaml с абсолютным путём, печатает статистику
 
 Запуск:
   python prepare_dataset.py "C:\\Users\\Timur\\Desktop\\clean_photos" dataset_v2 35
@@ -27,6 +28,8 @@ IMG_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 NAMES = ["Terrorist", "Counter-Terrorist", "Terrorist Head", "Counter-Terrorist Head"]
 OLD_PREFIX = "video_1_Record_2026-06-15"  # кадры из исходного видео
 
+badjson = []
+
 
 def norm(s):
     return str(s).lower().replace(" ", "").replace("-", "").replace("_", "")
@@ -41,9 +44,7 @@ def clamp(v):
 
 
 def json_to_yolo(jp):
-    """LabelMe json -> список YOLO-строк. None = json отсутствует/битый."""
-    if not jp.exists():
-        return None
+    """LabelMe json -> список YOLO-строк. None = битый json."""
     try:
         d = json.loads(jp.read_text(encoding="utf-8", errors="replace"))
     except Exception:
@@ -74,7 +75,6 @@ def json_to_yolo(jp):
 
 
 def txt_to_yolo(tp):
-    """Готовый YOLO .txt -> валидированные строки (None если файла нет)."""
     if not tp.exists():
         return None
     out = []
@@ -91,16 +91,29 @@ def txt_to_yolo(tp):
     return out
 
 
-badjson = []
 imgs = [p for p in SRC.rglob("*")
         if p.suffix.lower() in IMG_EXT and OUT not in p.resolve().parents]
 
-# --- собираем разметку для каждого фото ---
+# индекс всех json по имени файла (на случай, если разметка не рядом с фото)
+json_index = {}
+for jp in SRC.rglob("*.json"):
+    if OUT not in jp.resolve().parents:
+        json_index.setdefault(jp.stem, jp)
+
+
+def get_lines(img):
+    sib = img.with_suffix(".json")
+    jp = sib if sib.exists() else json_index.get(img.stem)
+    if jp is not None:
+        lines = json_to_yolo(jp)
+        if lines is not None:
+            return lines
+    return txt_to_yolo(img.with_suffix(".txt"))
+
+
 labeled_old, labeled_new, unlabeled = [], [], []
 for img in imgs:
-    lines = json_to_yolo(img.with_suffix(".json"))
-    if lines is None:
-        lines = txt_to_yolo(img.with_suffix(".txt"))
+    lines = get_lines(img)
     if lines is None:
         unlabeled.append(img.name)
     elif img.name.startswith(OLD_PREFIX):
@@ -108,30 +121,40 @@ for img in imgs:
     else:
         labeled_new.append((img, lines))
 
+labeled_old.sort(key=lambda t: t[0].name)
 labeled_new.sort(key=lambda t: t[0].name)
 print(f"Всего фото: {len(imgs)} | старых размеченных: {len(labeled_old)} "
       f"| новых размеченных: {len(labeled_new)} | без разметки: {len(unlabeled)}")
 
-val_items = labeled_new[-VAL_COUNT:] if len(labeled_new) > VAL_COUNT else labeled_new[len(labeled_new) * 4 // 5:]
+if labeled_new:
+    val_items = labeled_new[-VAL_COUNT:] if len(labeled_new) > VAL_COUNT \
+        else labeled_new[len(labeled_new) * 4 // 5:]
+else:
+    n = max(5, len(labeled_old) // 5)
+    val_items = labeled_old[-n:]
+    print("(!) новых размеченных нет - val собран из старых кадров того же видео, "
+          "метрики будут завышены. Доразметь новые фото и пересобери!")
+
 val_ids = {id(t) for t in val_items}
-train_items = labeled_old + [t for t in labeled_new if id(t) not in val_ids]
+train_items = [t for t in (labeled_old + labeled_new) if id(t) not in val_ids]
 print(f"Разметка: train = {len(train_items)} фото, val = {len(val_items)} фото")
+
+for s in ("train", "val"):
+    (OUT / "images" / s).mkdir(parents=True, exist_ok=True)
+    (OUT / "labels" / s).mkdir(parents=True, exist_ok=True)
 
 stats = {s: Counter() for s in ("train", "val")}
 
 
 def emit(img, lines, split):
     d = OUT / "images" / split
-    d.mkdir(parents=True, exist_ok=True)
     name = img.name
     if (d / name).exists():
         name = f"{img.parent.name}_{img.name}"
     shutil.copy2(img, d / name)
     for ln in lines:
         stats[split][int(ln.split()[0])] += 1
-    ld = OUT / "labels" / split
-    ld.mkdir(parents=True, exist_ok=True)
-    (ld / (Path(name).stem + ".txt")).write_text(
+    (OUT / "labels" / split / (Path(name).stem + ".txt")).write_text(
         "\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
 
@@ -145,10 +168,9 @@ for img, lines in val_items:
     + "".join(f"  {i}: {n}\n" for i, n in enumerate(NAMES)), encoding="utf-8")
 
 print("\n===== ИТОГ =====")
-for s in ("train", "val"):
+for s, items in (("train", train_items), ("val", val_items)):
     c = stats[s]
-    n_img = len(train_items) if s == "train" else len(val_items)
-    print(f"{s}: {n_img} изображений, {sum(c.values())} аннотаций")
+    print(f"{s}: {len(items)} изображений, {sum(c.values())} аннотаций")
     for i in range(len(NAMES)):
         print(f"  {NAMES[i]:22s} {c.get(i, 0)}")
 n_background = sum(1 for _, l in train_items + val_items if not l)
@@ -160,6 +182,4 @@ if badjson:
     print(f"(!) битые json: {len(badjson)} -> {badjson[:5]}")
 if unknown:
     print(f"(!) НЕИЗВЕСТНЫЕ имена классов: {dict(unknown)}")
-if sum(stats["val"].values()) == 0:
-    print("(!) ВНИМАНИЕ: в val 0 аннотаций - сначала доразметь новые фото!")
 print("Готово ->", OUT)
