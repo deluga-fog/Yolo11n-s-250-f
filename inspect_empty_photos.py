@@ -17,6 +17,7 @@
 """
 import argparse
 import os
+import shutil
 import sys
 import time
 import webbrowser
@@ -176,22 +177,23 @@ def generate_html_gallery(empty_photos: list, html_out: Path):
     print(f"[+] Сгенерирована наглядная HTML-галерея: {html_out.resolve()}")
 
 
-def interactive_opencv_review(empty_photos: list):
+def interactive_opencv_review(empty_photos: list, photos_dir: Path):
     if not HAS_CV2:
         print("[-] opencv-python не найден, интерактивный просмотрщик пропущен.")
         return
 
-    trash_dir = Path("clean_photos") / "_deleted_photos"
+    # Корзина для удаленных создается на ТОМ ЖЕ диске, где лежат сами фото!
+    trash_dir = photos_dir / "_deleted_photos"
     trash_dir.mkdir(parents=True, exist_ok=True)
 
     print("\n" + "=" * 70)
     print("      ИНТЕРАКТИВНОЕ ОКНО ПРОВЕРКИ ПУСТЫХ ФОТО")
     print("=" * 70)
     print("Управление клавишами:")
-    print("  [D] или [Delete]  - УДАЛИТЬ это фото (переместить в _deleted_photos)")
-    print("  [Пробел] или [->] - ОСТАВИТЬ фото и перейти к следующему")
+    print("  [D] или [Delete]     - УДАЛИТЬ это фото (переместить в _deleted_photos)")
+    print("  [Пробел] или [->]    - ОСТАВИТЬ фото и перейти к следующему")
     print("  [<-] (Стрелка влево) - Вернуться назад")
-    print("  [Q] или [Esc]     - Завершить просмотр")
+    print("  [Q] или [Esc]        - Завершить просмотр")
     print("=" * 70 + "\n")
 
     win_name = "Проверка пустых фото (D = Удалить | Пробел = Оставить | Q = Выход)"
@@ -235,14 +237,16 @@ def interactive_opencv_review(empty_photos: list):
             print("\nПросмотр прерван пользователем.")
             break
         elif key in (ord('d'), ord('D'), 127, 8):  # D, Delete, Backspace
-            # Удаляем фото (переносим в _deleted_photos)
             dest = trash_dir / p.name
-            p.replace(dest)
-            json_p = p.with_suffix(".json")
-            if json_p.exists():
-                json_p.replace(trash_dir / json_p.name)
-            deleted_count += 1
-            print(f"  [X] УДАЛЕНО: {p.name}")
+            try:
+                shutil.move(str(p), str(dest))
+                json_p = p.with_suffix(".json")
+                if json_p.exists():
+                    shutil.move(str(json_p), str(trash_dir / json_p.name))
+                deleted_count += 1
+                print(f"  [X] УДАЛЕНО: {p.name}")
+            except Exception as e:
+                print(f"  [-] Ошибка при удалении {p.name}: {e}")
             idx += 1
         elif key in (32, 83, 100):  # Пробел или стрелка вправо
             kept_count += 1
@@ -251,7 +255,6 @@ def interactive_opencv_review(empty_photos: list):
         elif key == 81:  # Стрелка влево
             idx = max(0, idx - 1)
         else:
-            # Любая другая клавиша - перейти вперед
             idx += 1
 
     cv2.destroyAllWindows()
@@ -275,43 +278,67 @@ def main():
     if not photos_dir.exists():
         sys.exit(f"Ошибка: папка {photos_dir} не найдена!")
 
-    model_p = Path(args.model) if args.model else find_latest_best_model()
-    if not model_p or not model_p.exists():
-        sys.exit("Ошибка: модель для проверки не найдена! Укажи: --model <путь_к_best.pt>")
+    cached_list_file = photos_dir / "empty_photos_list.txt"
 
-    print("=" * 70)
-    print("      ПОИСК ПУСТЫХ ФОТО С ПОМОЩЬЮ НЕЙРОСЕТИ (YOLO11s)")
-    print("=" * 70)
-    print(f"Папка с фото: {photos_dir.resolve()}")
-    print(f"Модель:       {model_p}")
-    print(f"Разрешение:   {args.imgsz}x{args.imgsz}")
-    print(f"Порог Conf:   {args.conf}")
-    print("=" * 70)
-
-    img_files = sorted([f for f in photos_dir.iterdir() if f.suffix.lower() in IMG_EXTS and not f.name.startswith("_")])
-    print(f"\nВсего фото для анализа: {len(img_files)}")
-    print("Запуск быстрого сканирования нейросетью на GPU...")
-
-    model = YOLO(str(model_p))
     empty_photos = []
-    found_targets_count = 0
 
-    t0 = time.time()
-    for idx, img_p in enumerate(img_files, 1):
-        res = model.predict(str(img_p), imgsz=args.imgsz, conf=args.conf, verbose=False)
-        boxes = res[0].boxes
-        if boxes is None or len(boxes) == 0:
-            empty_photos.append(img_p)
-        else:
-            found_targets_count += 1
+    # Проверяем, есть ли уже сохраненный список от недавнего сканирования
+    if cached_list_file.exists():
+        try:
+            lines = cached_list_file.read_text(encoding="utf-8").splitlines()
+            for ln in lines:
+                candidate = Path(ln.strip())
+                if candidate.exists():
+                    empty_photos.append(candidate)
+            if empty_photos:
+                print(f"[+] Найден готовый список недавнего сканирования ({len(empty_photos)} пустых фото)!")
+                print("Пропускаем долгое повторное сканирование на GPU...")
+        except Exception:
+            empty_photos = []
 
-        if idx % 50 == 0 or idx == len(img_files):
-            print(f"  Проверено: {idx}/{len(img_files)} (С целями: {found_targets_count}, Пустых: {len(empty_photos)})")
+    if not empty_photos:
+        model_p = Path(args.model) if args.model else find_latest_best_model()
+        if not model_p or not model_p.exists():
+            sys.exit("Ошибка: модель для проверки не найдена! Укажи: --model <путь_к_best.pt>")
 
-    total_time = time.time() - t0
-    print(f"\nСканирование завершено за {total_time:.1f} сек ({len(img_files)/max(0.1, total_time):.1f} кадров/сек)!")
-    print(f"  * Фото с врагами и головами: {found_targets_count}")
-    print(f"  * Подозреваемых пустых фото: {len(empty_photos)}")
+        print("=" * 70)
+        print("      ПОИСК ПУСТЫХ ФОТО С ПОМОЩЬЮ НЕЙРОСЕТИ (YOLO11s)")
+        print("=" * 70)
+        print(f"Папка с фото: {photos_dir.resolve()}")
+        print(f"Модель:       {model_p}")
+        print(f"Разрешение:   {args.imgsz}x{args.imgsz}")
+        print(f"Порог Conf:   {args.conf}")
+        print("=" * 70)
+
+        img_files = sorted([f for f in photos_dir.iterdir() if f.suffix.lower() in IMG_EXTS and not f.name.startswith("_")])
+        print(f"\nВсего фото для анализа: {len(img_files)}")
+        print("Запуск быстрого сканирования нейросетью на GPU...")
+
+        model = YOLO(str(model_p))
+        found_targets_count = 0
+
+        t0 = time.time()
+        for idx, img_p in enumerate(img_files, 1):
+            res = model.predict(str(img_p), imgsz=args.imgsz, conf=args.conf, verbose=False)
+            boxes = res[0].boxes
+            if boxes is None or len(boxes) == 0:
+                empty_photos.append(img_p)
+            else:
+                found_targets_count += 1
+
+            if idx % 50 == 0 or idx == len(img_files):
+                print(f"  Проверено: {idx}/{len(img_files)} (С целями: {found_targets_count}, Пустых: {len(empty_photos)})")
+
+        total_time = time.time() - t0
+        print(f"\nСканирование завершено за {total_time:.1f} сек!")
+        print(f"  * Фото с врагами и головами: {found_targets_count}")
+        print(f"  * Подозреваемых пустых фото: {len(empty_photos)}")
+
+        # Сохраняем кэш списка, чтобы при сбое не сканировать заново
+        try:
+            cached_list_file.write_text("\n".join(str(p.resolve()) for p in empty_photos), encoding="utf-8")
+        except Exception:
+            pass
 
     if not empty_photos:
         print("\nПоздравляем! Пустых фото не найдено, во всех кадрах есть враги!")
@@ -328,7 +355,7 @@ def main():
         pass
 
     # 3. Запускаем интерактивный просмотр с кнопками D и Пробел
-    interactive_opencv_review(empty_photos)
+    interactive_opencv_review(empty_photos, photos_dir)
 
 
 if __name__ == "__main__":
