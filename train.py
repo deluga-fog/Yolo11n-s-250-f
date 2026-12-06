@@ -35,11 +35,11 @@ MODEL_MAP = {
     "yolo11m.pt": "yolo11m.pt",
 }
 
-# Рекомендованные безопасные батчи для GTX 1660 Ti (6 GB VRAM) при imgsz=960
+# Рекомендованные безопасные батчи для GTX 1660 Ti (6 GB VRAM) при imgsz=960 в FP32 (AMP отключен)
 DEFAULT_BATCH_960 = {
-    "yolo11n.pt": 16,
-    "yolo11s.pt": 8,
-    "yolo11m.pt": 4,
+    "yolo11n.pt": 8,
+    "yolo11s.pt": 4,
+    "yolo11m.pt": 2,
 }
 
 
