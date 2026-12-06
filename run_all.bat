@@ -23,6 +23,7 @@ curl -L -o repo.zip "https://github.com/deluga-fog/Yolo11n-s-250-f/archive/refs/
 tar -xf repo.zip || goto fail
 ren "Yolo11n-s-250-f-arena-c5727afa-yolo11n-s-250-f" repo || goto fail
 copy /y repo\*.py . >nul || goto fail
+copy /y repo\*.bat . >nul || goto fail
 copy /y repo\requirements.txt . >nul || goto fail
 
 echo.
