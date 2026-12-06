@@ -1,0 +1,17 @@
+# X-AnyLabeling: Auto -> Load Custom Model -> выбрать этот config_960.yaml
+# (config_960.yaml и best_960.onnx должны лежать в одной папке)
+type: yolov8
+name: cs-yolo11n-v2-960
+display_name: CS YOLO11n v2 960x960 (T/CT/Heads)
+model_path: best.onnx
+input_width: 960
+input_height: 960
+confidence_threshold: 0.35
+score_threshold: 0.35
+nms_threshold: 0.45
+iou_threshold: 0.45
+classes:
+- Terrorist
+- Counter-Terrorist
+- Terrorist Head
+- Counter-Terrorist Head
