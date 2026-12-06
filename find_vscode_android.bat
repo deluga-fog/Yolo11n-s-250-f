@@ -172,6 +172,15 @@ for /f "tokens=*" %%i in ('where adb.exe 2^>nul') do (
     echo   [+] adb.exe в PATH: %%i >> "%REPORT%"
 )
 
+if not defined FOUND_SDK (
+    echo   [*] Поиск остаточного Android SDK на диске E: (UE5 / Android Studio)...
+    for /f "usebackq delims=" %%i in (`powershell -NoProfile -ExecutionPolicy Bypass -Command "$f = Get-ChildItem -Path 'E:\' -Filter 'adb.exe' -Recurse -Depth 6 -ErrorAction SilentlyContinue | Select-Object -First 1; if ($f) { Write-Output (Split-Path -Parent (Split-Path -Parent $f.FullName)) }"`) do (
+        set "FOUND_SDK=%%i"
+        echo   [+] НАЙДЕН ANDROID SDK НА ДИСКЕ E: %%i
+        echo   [+] НАЙДЕН ANDROID SDK НА ДИСКЕ E: %%i >> "%REPORT%"
+    )
+)
+
 if defined FOUND_SDK (
     echo.
     echo     Детализация Android SDK (%FOUND_SDK%):
@@ -254,6 +263,14 @@ for /f "tokens=*" %%i in ('where java.exe 2^>nul') do (
 )
 
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$dirs = @('C:\Program Files\Java', 'C:\Program Files\Eclipse Adoptium', 'C:\Program Files\Zulu', 'C:\Program Files\Microsoft\jdk*', 'C:\Program Files\Amazon Corretto', 'C:\Program Files\Android\Android Studio\jbr', 'C:\Program Files\Android\Android Studio\jre', 'D:\Program Files\Java', 'E:\Program Files\Java'); foreach ($d in $dirs) { if (Test-Path $d) { $sub = Get-ChildItem -Path $d -ErrorAction SilentlyContinue; foreach ($s in $sub) { Write-Host ('   [+] Обнаружен JDK/JRE: ' + $s.FullName); Add-Content -Path $env:REPORT -Value ('   [+] Обнаружен JDK/JRE: ' + $s.FullName) } } }"
+
+if not defined FOUND_JAVA (
+    for /f "usebackq delims=" %%i in (`powershell -NoProfile -ExecutionPolicy Bypass -Command "$j = Get-ChildItem -Path 'E:\' -Filter 'javac.exe' -Recurse -Depth 6 -ErrorAction SilentlyContinue | Select-Object -First 1; if ($j) { Write-Output (Split-Path -Parent (Split-Path -Parent $j.FullName)) } else { $j2 = Get-ChildItem -Path 'E:\' -Filter 'java.exe' -Recurse -Depth 6 -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'jbr|jdk|jre' } | Select-Object -First 1; if ($j2) { Write-Output (Split-Path -Parent (Split-Path -Parent $j2.FullName)) } }"`) do (
+        set "FOUND_JAVA=%%i"
+        echo   [+] НАЙДЕН JDK/JRE НА ДИСКЕ E: %%i
+        echo   [+] НАЙДЕН JDK/JRE НА ДИСКЕ E: %%i >> "%REPORT%"
+    )
+)
 
 for /f "tokens=*" %%v in ('java -version 2^>^&1') do (
     echo       %%v
