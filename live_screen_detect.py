@@ -14,7 +14,7 @@
 
 Запуск:
   python live_screen_detect.py
-  python live_screen_detect.py --model runs/detect/.../weights/best.pt --imgsz 960
+  python live_screen_detect.py --raw_dir "C:\\Users\\Timur\\Desktop\\clean_photos" --res 2354x1080
 """
 import argparse
 import sys
@@ -56,6 +56,28 @@ def find_latest_best_model():
     return None
 
 
+def get_default_clean_photos_dir() -> Path:
+    candidates = [
+        Path(r"C:\Users\Timur\Desktop\clean_photos"),
+        Path.home() / "Desktop" / "clean_photos",
+        Path("clean_photos"),
+    ]
+    for c in candidates:
+        if c.exists() and c.is_dir():
+            return c
+    # Если еще не существует, берем рабочий стол
+    desktop_dir = Path.home() / "Desktop" / "clean_photos"
+    return desktop_dir
+
+
+def parse_res(res_str: str):
+    try:
+        parts = res_str.lower().replace("х", "x").split("x")
+        return int(parts[0].strip()), int(parts[1].strip())
+    except Exception:
+        return 2354, 1080
+
+
 def main():
     p = argparse.ArgumentParser(description="Real-time screen detection with YOLO11")
     p.add_argument("--model", help="путь к best.pt (если не указан, берется последний)")
@@ -64,33 +86,38 @@ def main():
     p.add_argument("--device", default="0", help="устройство: 0 для GPU, cpu для процессора")
     p.add_argument("--crop_center", action="store_true", help="захватывать только центр экрана 960x960")
     p.add_argument("--autosnap", action="store_true", help="включить авто-снимки сразу при старте")
-    p.add_argument("--snap_dir", default="auto_snapshots", help="папка для сохранения снимков")
+    p.add_argument("--raw_dir", help="папка для чистых фото (по умолчанию clean_photos на рабочем столе)")
+    p.add_argument("--res", default="2354x1080", help="разрешение сохраняемых фото (по умолчанию 2354x1080)")
     args = p.parse_args()
 
     model_path = Path(args.model) if args.model else find_latest_best_model()
     if not model_path or not model_path.exists():
         sys.exit("Ошибка: модель не найдена! Укажи путь вручную: --model <путь_к_best.pt>")
 
-    # Создаем папку для снимков
-    snap_dir = Path(args.snap_dir)
-    raw_snap_dir = snap_dir / "raw_dataset"
-    debug_snap_dir = snap_dir / "annotated"
-    raw_snap_dir.mkdir(parents=True, exist_ok=True)
-    debug_snap_dir.mkdir(parents=True, exist_ok=True)
+    target_w, target_h = parse_res(args.res)
+
+    # Папка для чистых фото (для датасета)
+    raw_dir = Path(args.raw_dir) if args.raw_dir else get_default_clean_photos_dir()
+    raw_dir.mkdir(parents=True, exist_ok=True)
+
+    # Папка для отладочных превью с рамками
+    debug_dir = Path("auto_snapshots") / "annotated"
+    debug_dir.mkdir(parents=True, exist_ok=True)
 
     print("=" * 70)
     print("      РЕАЛ-ТАЙМ ДЕТЕКЦИЯ ЭКРАНА С YOLO11 + АВТО-СНИМКИ")
     print("=" * 70)
-    print(f"Модель:         {model_path}")
-    print(f"Разрешение:     {args.imgsz}x{args.imgsz}")
-    print(f"Начальный Conf: {args.conf}")
-    print(f"Папка снимков:  {snap_dir.resolve()}")
+    print(f"Модель:          {model_path}")
+    print(f"Разрешение сетки: {args.imgsz}x{args.imgsz}")
+    print(f"Порог Confidence: {args.conf}")
+    print(f"Сохранение фото: {raw_dir.resolve()}")
+    print(f"Формат фото:     {target_w}x{target_h} (под твой датасет)")
     print("Горячие клавиши:")
-    print("  Q / Esc - Выход")
-    print("  C       - Смена режима (Центр экрана / Весь экран)")
-    print("  S       - Вкл/Выкл АВТО-СНИМКИ при уверенности ~40%")
-    print("  ПРОБЕЛ  - Сделать ручной снимок текущего экрана")
-    print("  + / -   - Изменение порога уверенности (Confidence)")
+    print("  Q / Esc  - Выход")
+    print("  C        - Смена режима (Центр экрана / Весь экран)")
+    print("  S        - Вкл/Выкл АВТО-СНИМКИ при уверенности ~40%")
+    print("  ПРОБЕЛ   - Сделать ручной снимок прямо сейчас")
+    print("  + / -    - Изменение порога уверенности (Confidence)")
     print("=" * 70)
 
     print("\nЗагрузка модели в память...")
@@ -112,11 +139,10 @@ def main():
     crop_size = args.imgsz
     conf_val = args.conf
 
-    # Параметры авто-снимков
     auto_snap = args.autosnap
     snap_count = 0
     last_snap_time = 0.0
-    snap_cooldown = 1.0       # минимум 1 секунда между снимками (чтобы не спамить)
+    snap_cooldown = 1.0       # минимум 1 секунда между снимками
     last_notify_text = ""
     notify_until = 0.0
 
@@ -159,14 +185,13 @@ def main():
             )
             inf_time_ms = (time.time() - t0) * 1000.0
 
-            # 3. Проверка триггера авто-снимка (~40% уверенности: зона 35% - 50%)
+            # 3. Триггер авто-снимка (~40% уверенности: диапазон 35% - 50%)
             boxes = results[0].boxes
             trigger_auto_snap = False
             trigger_conf = 0.0
 
             if auto_snap and boxes is not None and len(boxes) > 0:
                 confs = boxes.conf.cpu().numpy()
-                # Ищем боксы с пограничной уверенностью от 0.35 до 0.50 (сложные спорные кадры)
                 uncertain_confs = [c for c in confs if 0.35 <= c <= 0.52]
                 if uncertain_confs:
                     now = time.time()
@@ -178,19 +203,25 @@ def main():
             # 4. Отрисовка детекций
             annotated_frame = results[0].plot()
 
-            # Сохранение снимка при триггере
+            # Сохранение снимка при срабатывании авто-триггера
             if trigger_auto_snap:
                 snap_count += 1
                 stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19]
-                raw_filename = raw_snap_dir / f"snap_{stamp}_conf{int(trigger_conf*100)}.jpg"
-                debug_filename = debug_snap_dir / f"snap_{stamp}_conf{int(trigger_conf*100)}_annotated.jpg"
+                raw_filename = raw_dir / f"auto_{stamp}_conf{int(trigger_conf*100)}.jpg"
+                debug_filename = debug_dir / f"auto_{stamp}_conf{int(trigger_conf*100)}_annotated.jpg"
 
-                cv2.imwrite(str(raw_filename), clean_frame)
-                cv2.imwrite(str(debug_filename), annotated_frame)
+                # Приводим к эталонному разрешению датасета 2354x1080
+                if clean_frame.shape[1] != target_w or clean_frame.shape[0] != target_h:
+                    save_raw = cv2.resize(clean_frame, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
+                else:
+                    save_raw = clean_frame
 
-                last_notify_text = f"AUTO-SNAP #{snap_count} (Conf {int(trigger_conf*100)}%)"
-                notify_until = time.time() + 1.5
-                print(f"[+] Авто-снимок сохранен: {raw_filename.name}")
+                cv2.imwrite(str(raw_filename), save_raw, [cv2.IMWRITE_JPEG_QUALITY, 95])
+                cv2.imwrite(str(debug_filename), annotated_frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
+
+                last_notify_text = f"AUTO -> clean_photos ({target_w}x{target_h}, {int(trigger_conf*100)}%)"
+                notify_until = time.time() + 1.8
+                print(f"[+] Снимок сохранен в clean_photos: {raw_filename.name} ({target_w}x{target_h})")
 
             # 5. Расчет FPS
             curr_time = time.time()
@@ -222,23 +253,23 @@ def main():
             # Строка 2: Статус авто-снимков
             cv2.putText(
                 annotated_frame,
-                f"{snap_text} | Range: 35-50% conf | Space: Manual snap",
+                f"{snap_text} | Save: {target_w}x{target_h} -> clean_photos | Space: Snap",
                 (20, 70),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.65,
+                0.62,
                 snap_color,
                 2,
                 cv2.LINE_AA
             )
 
-            # Всплывающее уведомление о сохранении снимка
+            # Всплывающее уведомление
             if time.time() < notify_until:
                 cv2.putText(
                     annotated_frame,
                     f"[SAVED] {last_notify_text}",
                     (20, 110),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.85,
+                    0.80,
                     (0, 140, 255),
                     2,
                     cv2.LINE_AA
@@ -256,17 +287,23 @@ def main():
             elif key in (ord('s'), ord('S')):
                 auto_snap = not auto_snap
                 status = "ВКЛЮЧЕН" if auto_snap else "ВЫКЛЮЧЕН"
-                print(f"[Авто-снимки] Режим авто-снимков при ~40% уверенности: {status}")
+                print(f"[Авто-снимки] Режим авто-снимков в clean_photos: {status}")
             elif key == 32:  # Пробел - ручной снимок
                 snap_count += 1
                 stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19]
-                raw_filename = raw_snap_dir / f"manual_{stamp}.jpg"
-                debug_filename = debug_snap_dir / f"manual_{stamp}_annotated.jpg"
-                cv2.imwrite(str(raw_filename), clean_frame)
-                cv2.imwrite(str(debug_filename), annotated_frame)
-                last_notify_text = f"MANUAL SNAP #{snap_count}"
-                notify_until = time.time() + 1.5
-                print(f"[+] Ручной снимок сохранен: {raw_filename.name}")
+                raw_filename = raw_dir / f"manual_{stamp}.jpg"
+                debug_filename = debug_dir / f"manual_{stamp}_annotated.jpg"
+
+                if clean_frame.shape[1] != target_w or clean_frame.shape[0] != target_h:
+                    save_raw = cv2.resize(clean_frame, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
+                else:
+                    save_raw = clean_frame
+
+                cv2.imwrite(str(raw_filename), save_raw, [cv2.IMWRITE_JPEG_QUALITY, 95])
+                cv2.imwrite(str(debug_filename), annotated_frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
+                last_notify_text = f"MANUAL -> clean_photos ({target_w}x{target_h})"
+                notify_until = time.time() + 1.8
+                print(f"[+] Ручной снимок сохранен в clean_photos: {raw_filename.name} ({target_w}x{target_h})")
             elif key in (ord('+'), ord('=')):
                 conf_val = min(0.95, round(conf_val + 0.05, 2))
                 print(f"[Настройка] Confidence: {conf_val}")
@@ -278,8 +315,8 @@ def main():
         if sct:
             sct.close()
         cv2.destroyAllWindows()
-        print(f"\nЗавершено. Всего сохранено снимков: {snap_count}")
-        print(f"Чистые кадры для датасета: {raw_snap_dir.resolve()}")
+        print(f"\nЗавершено. Сохранено новых фото: {snap_count}")
+        print(f"Все чистые фото лежат в: {raw_dir.resolve()}")
 
 
 if __name__ == "__main__":
