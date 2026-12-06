@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """Полный экспорт обученной модели (YOLO11 n / s / m) в форматы:
-  1. TFLite Float32  (для CS v2 Android приложения)
-  2. TFLite INT8     (для высокоскоростного NPU-инференса)
-  3. ONNX            (для X-AnyLabeling, ПК, TensorRT, OpenVINO)
-  4. config.yaml     (готовый конфиг для разметки в X-AnyLabeling)
+  1. ONNX            (работает на Windows! для X-AnyLabeling, ПК, TensorRT)
+  2. config.yaml     (готовый конфиг для разметки в X-AnyLabeling)
+  3. TFLite Float32  (для CS v2 Android приложения, требует Linux или экспорт агентом)
+  4. TFLite INT8     (для NPU инференса, требует Linux или экспорт агентом)
 
 Запуск:
   python export_all.py --model runs/detect/.../weights/best.pt --imgsz 960
-  python export_all.py --all --imgsz 960   (экспортирует все модели из last_runs.txt)
+  python export_all.py --all --imgsz 960
 """
 import argparse
 import shutil
+import sys
 from pathlib import Path
 from ultralytics import YOLO
 import yaml
@@ -76,40 +77,49 @@ def export_single_model(model_pt: Path, data_yaml: Path, imgsz: int, base_export
         except Exception as e:
             print(f"Предупреждение при чтении data.yaml: {e}")
 
-    # 2. Экспорт Float32 TFLite
-    print("\n[1/3] Экспорт Float32 TFLite...")
     model = YOLO(str(model_pt))
-    f32_exported = model.export(format="tflite", imgsz=imgsz)
-    f32_dest = target_dir / f"{model_pt.stem}_float32.tflite"
-    shutil.copy2(f32_exported, f32_dest)
-    print(f"  -> Сохранен: {f32_dest} ({f32_dest.stat().st_size / 1024 / 1024:.2f} МБ)")
 
-    # 3. Экспорт INT8 TFLite (с калибровкой)
-    print("\n[2/3] Экспорт INT8 TFLite...")
-    try:
-        int8_exported = model.export(format="tflite", int8=True, data=str(data_yaml), imgsz=imgsz)
-        int8_dest = target_dir / f"{model_pt.stem}_int8.tflite"
-        shutil.copy2(int8_exported, int8_dest)
-        print(f"  -> Сохранен: {int8_dest} ({int8_dest.stat().st_size / 1024 / 1024:.2f} МБ)")
-    except Exception as e:
-        print(f"  [-] Ошибка при экспорте INT8: {e}")
-
-    # 4. Экспорт ONNX
-    print("\n[3/3] Экспорт ONNX...")
+    # 2. Экспорт ONNX (ПЕРВЫМ ДЕЛОМ - работает на Windows на 100%)
+    print("\n[1/3] Экспорт ONNX (для X-AnyLabeling и ПК)...")
     try:
         onnx_exported = model.export(format="onnx", imgsz=imgsz, opset=18)
         onnx_dest = target_dir / f"{model_pt.stem}.onnx"
         shutil.copy2(onnx_exported, onnx_dest)
-        print(f"  -> Сохранен: {onnx_dest} ({onnx_dest.stat().st_size / 1024 / 1024:.2f} МБ)")
+        print(f"  [+] УСПЕШНО: {onnx_dest} ({onnx_dest.stat().st_size / 1024 / 1024:.2f} МБ)")
     except Exception as e:
         print(f"  [-] Ошибка при экспорте ONNX: {e}")
 
-    # 5. Генерация конфига для X-AnyLabeling
+    # 3. Генерация конфига для X-AnyLabeling
     cfg_path = target_dir / "config.yaml"
     generate_anylabeling_config(cfg_path, model_name, f"{model_pt.stem}.onnx", imgsz, class_names)
-    print(f"[+] Сгенерирован конфиг для X-AnyLabeling: {cfg_path}")
+    print(f"  [+] Сгенерирован конфиг для X-AnyLabeling: {cfg_path}")
 
-    # 6. Текстовая памятка для разработчика Android
+    # 4. Экспорт Float32 TFLite (с защитой от ограничения Google LiteRT на Windows)
+    print("\n[2/3] Экспорт Float32 TFLite (для Android)...")
+    try:
+        f32_exported = model.export(format="tflite", imgsz=imgsz)
+        f32_dest = target_dir / f"{model_pt.stem}_float32.tflite"
+        shutil.copy2(f32_exported, f32_dest)
+        print(f"  [+] УСПЕШНО: {f32_dest} ({f32_dest.stat().st_size / 1024 / 1024:.2f} МБ)")
+    except AssertionError as e:
+        print(f"  [i] На Windows Google LiteRT не поддерживает экспорт TFLite ({e}).")
+        print("      -> Скинь этот best.pt агенту в чат, и он моментально сконвертирует его в TFLite на Linux!")
+    except Exception as e:
+        print(f"  [i] TFLite пропущен на Windows: {e}")
+
+    # 5. Экспорт INT8 TFLite
+    print("\n[3/3] Экспорт INT8 TFLite (для Hexagon NPU)...")
+    try:
+        int8_exported = model.export(format="tflite", int8=True, data=str(data_yaml), imgsz=imgsz)
+        int8_dest = target_dir / f"{model_pt.stem}_int8.tflite"
+        shutil.copy2(int8_exported, int8_dest)
+        print(f"  [+] УСПЕШНО: {int8_dest} ({int8_dest.stat().st_size / 1024 / 1024:.2f} МБ)")
+    except AssertionError as e:
+        print(f"  [i] На Windows Google LiteRT не поддерживает экспорт INT8 TFLite ({e}).")
+    except Exception as e:
+        print(f"  [i] INT8 TFLite пропущен на Windows: {e}")
+
+    # 6. Памятка для Android
     readme_path = target_dir / "README_APP_INTEGRATION.txt"
     readme_content = f"""ИНФОРМАЦИЯ ДЛЯ ИНТЕГРАЦИИ В ANDROID (STANDOFFCV):
 ------------------------------------------------------------
@@ -132,7 +142,6 @@ def export_single_model(model_pt: Path, data_yaml: Path, imgsz: int, base_export
 ------------------------------------------------------------
 """
     readme_path.write_text(readme_content, encoding="utf-8")
-    print(f"[+] Создана памятка для приложения: {readme_path}")
 
 
 def main():
@@ -164,7 +173,7 @@ def main():
         export_single_model(m, Path(args.data), args.imgsz, base_out)
 
     print("\n" + "=" * 75)
-    print(f" ВСЕ ЭКСПОРТЫ УСПЕШНО ЗАВЕРШЕНЫ В ПАПКУ '{base_out}'!")
+    print(f" ЭКСПОРТ ЗАВЕРШЕН! Файлы лежат в папке '{base_out}'")
     print("=" * 75)
 
 
