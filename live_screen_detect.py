@@ -1,27 +1,38 @@
 #!/usr/bin/env python3
 """Реал-тайм детекция экрана на ПК с помощью обученной модели YOLO11.
 
-Захватывает экран (или видео/зеркало игры через Scrcpy/эмулятор),
-прогоняет через обученную модель в реальном времени и рисует боксы голов и тел.
+Специально настроен на захват окна телефона/Scrcpy: "CPH2747" (OnePlus / Standoff 2).
+Автоматически отслеживает перемещение и размер окна на экране!
 
 Управление:
   Q или Esc - Выход
-  C         - Переключить: Центр экрана (960x960 вокруг прицела) / Весь экран
-  S         - Вкл/Выкл АВТО-СНИМКИ при уверенности ~40% (сбор сложных кадров)
+  W         - Переключить: Захват окна CPH2747 / Весь монитор / Центр
+  S         - Вкл/Выкл АВТО-СНИМКИ при уверенности ~40% (сразу в clean_photos в 2354x1080)
   Пробел    - Сделать ручной снимок текущего кадра
   + / =     - Увеличить порог уверенности (Confidence)
   -         - Уменьшить порог уверенности (Confidence)
 
 Запуск:
-  python live_screen_detect.py
-  python live_screen_detect.py --raw_dir "C:\\Users\\Timur\\Desktop\\clean_photos" --res 2354x1080
+  python live_screen_detect.py --window CPH2747
 """
 import argparse
+import ctypes
+from ctypes import wintypes
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
 import numpy as np
+
+# Включаем правильную поддержку DPI в Windows (чтобы координаты окна были пиксель-в-пиксель)
+if sys.platform == "win32":
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
 
 try:
     import cv2
@@ -36,6 +47,46 @@ except ImportError:
 
 from PIL import ImageGrab
 from ultralytics import YOLO
+
+
+def find_windows_by_substring(substr: str):
+    if sys.platform != "win32":
+        return []
+
+    user32 = ctypes.windll.user32
+    results = []
+
+    def enum_proc(hwnd, lParam):
+        if user32.IsWindowVisible(hwnd):
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length > 0:
+                buff = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buff, length + 1)
+                title = buff.value
+                if substr.lower() in title.lower():
+                    results.append((hwnd, title))
+        return True
+
+    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows(WNDENUMPROC(enum_proc), 0)
+    return results
+
+
+def get_client_rect(hwnd):
+    if sys.platform != "win32":
+        return None
+    user32 = ctypes.windll.user32
+    rect = wintypes.RECT()
+    # Получаем размер клиентской области (без рамок и шапки окна)
+    user32.GetClientRect(hwnd, ctypes.byref(rect))
+    pt = wintypes.POINT(0, 0)
+    user32.ClientToScreen(hwnd, ctypes.byref(pt))
+
+    w = rect.right - rect.left
+    h = rect.bottom - rect.top
+    if w <= 0 or h <= 0:
+        return None
+    return pt.x, pt.y, w, h
 
 
 def find_latest_best_model():
@@ -65,9 +116,7 @@ def get_default_clean_photos_dir() -> Path:
     for c in candidates:
         if c.exists() and c.is_dir():
             return c
-    # Если еще не существует, берем рабочий стол
-    desktop_dir = Path.home() / "Desktop" / "clean_photos"
-    return desktop_dir
+    return Path.home() / "Desktop" / "clean_photos"
 
 
 def parse_res(res_str: str):
@@ -80,11 +129,11 @@ def parse_res(res_str: str):
 
 def main():
     p = argparse.ArgumentParser(description="Real-time screen detection with YOLO11")
+    p.add_argument("--window", default="CPH2747", help="название окна для захвата (по умолчанию CPH2747)")
     p.add_argument("--model", help="путь к best.pt (если не указан, берется последний)")
     p.add_argument("--imgsz", type=int, default=960, help="разрешение инференса (по умолчанию 960)")
     p.add_argument("--conf", type=float, default=0.35, help="порог confidence (по умолчанию 0.35)")
     p.add_argument("--device", default="0", help="устройство: 0 для GPU, cpu для процессора")
-    p.add_argument("--crop_center", action="store_true", help="захватывать только центр экрана 960x960")
     p.add_argument("--autosnap", action="store_true", help="включить авто-снимки сразу при старте")
     p.add_argument("--raw_dir", help="папка для чистых фото (по умолчанию clean_photos на рабочем столе)")
     p.add_argument("--res", default="2354x1080", help="разрешение сохраняемых фото (по умолчанию 2354x1080)")
@@ -95,32 +144,29 @@ def main():
         sys.exit("Ошибка: модель не найдена! Укажи путь вручную: --model <путь_к_best.pt>")
 
     target_w, target_h = parse_res(args.res)
-
-    # Папка для чистых фото (для датасета)
     raw_dir = Path(args.raw_dir) if args.raw_dir else get_default_clean_photos_dir()
     raw_dir.mkdir(parents=True, exist_ok=True)
 
-    # Папка для отладочных превью с рамками
     debug_dir = Path("auto_snapshots") / "annotated"
     debug_dir.mkdir(parents=True, exist_ok=True)
 
     print("=" * 70)
-    print("      РЕАЛ-ТАЙМ ДЕТЕКЦИЯ ЭКРАНА С YOLO11 + АВТО-СНИМКИ")
+    print("      РЕАЛ-ТАЙМ ДЕТЕКЦИЯ ОКНА CPH2747 С YOLO11")
     print("=" * 70)
+    print(f"Целевое окно:    '{args.window}' (OnePlus / Scrcpy)")
     print(f"Модель:          {model_path}")
-    print(f"Разрешение сетки: {args.imgsz}x{args.imgsz}")
-    print(f"Порог Confidence: {args.conf}")
-    print(f"Сохранение фото: {raw_dir.resolve()}")
-    print(f"Формат фото:     {target_w}x{target_h} (под твой датасет)")
+    print(f"Разрешение:      {args.imgsz}x{args.imgsz}")
+    print(f"Порог Conf:      {args.conf}")
+    print(f"Папка снимков:   {raw_dir.resolve()} (в {target_w}x{target_h})")
     print("Горячие клавиши:")
     print("  Q / Esc  - Выход")
-    print("  C        - Смена режима (Центр экрана / Весь экран)")
+    print("  W        - Переключить: Окно CPH2747 / Весь экран / Центр")
     print("  S        - Вкл/Выкл АВТО-СНИМКИ при уверенности ~40%")
-    print("  ПРОБЕЛ   - Сделать ручной снимок прямо сейчас")
+    print("  ПРОБЕЛ   - Сделать ручной снимок текущего окна")
     print("  + / -    - Изменение порога уверенности (Confidence)")
     print("=" * 70)
 
-    print("\nЗагрузка модели в память...")
+    print("\nЗагрузка модели на видеокарту...")
     model = YOLO(str(model_path))
 
     dummy = np.zeros((args.imgsz, args.imgsz, 3), dtype=np.uint8)
@@ -128,53 +174,84 @@ def main():
 
     sct = mss.mss() if HAS_MSS else None
 
-    if HAS_MSS:
-        monitor = sct.monitors[1]
-        screen_w, screen_h = monitor["width"], monitor["height"]
-    else:
-        full_img = ImageGrab.grab()
-        screen_w, screen_h = full_img.size
+    # Режимы захвата: 'window', 'fullscreen', 'center'
+    capture_mode = "window" if args.window else "fullscreen"
+    window_title_target = args.window
+    cached_hwnd = None
+    cached_title = ""
 
-    center_crop = args.crop_center
-    crop_size = args.imgsz
     conf_val = args.conf
-
     auto_snap = args.autosnap
     snap_count = 0
     last_snap_time = 0.0
-    snap_cooldown = 1.0       # минимум 1 секунда между снимками
+    snap_cooldown = 1.0
     last_notify_text = ""
     notify_until = 0.0
 
     fps_list = []
     prev_time = time.time()
 
-    win_name = f"CS Detection Live - {model_path.name} ({args.imgsz}x{args.imgsz})"
+    win_name = f"CS Detection Live - {model_path.name} [{args.window}]"
     cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(win_name, 960, 540)
+    cv2.resizeWindow(win_name, 1177, 540)  # Сохраняем пропорции 2354x1080
 
     try:
         while True:
-            # 1. Захват экрана
-            if center_crop:
-                left = max(0, (screen_w - crop_size) // 2)
-                top = max(0, (screen_h - crop_size) // 2)
+            frame = None
+            mode_desc = ""
+
+            # 1. Попытка захвата окна CPH2747
+            if capture_mode == "window":
+                # Ищем окно
+                if not cached_hwnd or not ctypes.windll.user32.IsWindow(cached_hwnd):
+                    hwnds = find_windows_by_substring(window_title_target)
+                    if hwnds:
+                        cached_hwnd, cached_title = hwnds[0]
+                        print(f"[+] Захвачено окно: '{cached_title}'")
+                    else:
+                        cached_hwnd = None
+
+                if cached_hwnd:
+                    coords = get_client_rect(cached_hwnd)
+                    if coords:
+                        gx, gy, gw, gh = coords
+                        mode_desc = f"WINDOW: {cached_title} ({gw}x{gh})"
+                        if HAS_MSS:
+                            bbox = {"left": gx, "top": gy, "width": gw, "height": gh}
+                            frame = np.array(sct.grab(bbox))[:, :, :3]
+                        else:
+                            frame = np.array(ImageGrab.grab(bbox=(gx, gy, gx + gw, gy + gh)))
+                            frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+
+            # Если окно не найдено или режим 'fullscreen' / 'center'
+            if frame is None or frame.size == 0:
                 if HAS_MSS:
-                    bbox = {"left": left, "top": top, "width": crop_size, "height": crop_size}
-                    frame = np.array(sct.grab(bbox))[:, :, :3]
+                    mon = sct.monitors[1]
+                    sw, sh = mon["width"], mon["height"]
                 else:
-                    frame = np.array(ImageGrab.grab(bbox=(left, top, left + crop_size, top + crop_size)))
-                    frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
-            else:
-                if HAS_MSS:
-                    frame = np.array(sct.grab(monitor))[:, :, :3]
+                    sw, sh = ImageGrab.grab().size
+
+                if capture_mode == "center":
+                    mode_desc = f"CENTER 960x960"
+                    cx = max(0, (sw - args.imgsz) // 2)
+                    cy = max(0, (sh - args.imgsz) // 2)
+                    if HAS_MSS:
+                        bbox = {"left": cx, "top": cy, "width": args.imgsz, "height": args.imgsz}
+                        frame = np.array(sct.grab(bbox))[:, :, :3]
+                    else:
+                        frame = np.array(ImageGrab.grab(bbox=(cx, cy, cx + args.imgsz, cy + args.imgsz)))
+                        frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
                 else:
-                    frame = np.array(ImageGrab.grab())
-                    frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+                    mode_desc = f"FULLSCREEN ({sw}x{sh})"
+                    if HAS_MSS:
+                        frame = np.array(sct.grab(sct.monitors[1]))[:, :, :3]
+                    else:
+                        frame = np.array(ImageGrab.grab())
+                        frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
 
             clean_frame = frame.copy()
 
-            # 2. Инференс YOLO
+            # 2. Инференс модели YOLO11s на 960px
             t0 = time.time()
             results = model.predict(
                 frame,
@@ -185,7 +262,7 @@ def main():
             )
             inf_time_ms = (time.time() - t0) * 1000.0
 
-            # 3. Триггер авто-снимка (~40% уверенности: диапазон 35% - 50%)
+            # 3. Триггер авто-снимка при уверенности ~40% (35% - 50%)
             boxes = results[0].boxes
             trigger_auto_snap = False
             trigger_conf = 0.0
@@ -200,17 +277,16 @@ def main():
                         trigger_conf = float(uncertain_confs[0])
                         last_snap_time = now
 
-            # 4. Отрисовка детекций
+            # 4. Отрисовка боксов
             annotated_frame = results[0].plot()
 
-            # Сохранение снимка при срабатывании авто-триггера
+            # Автосохранение кадра
             if trigger_auto_snap:
                 snap_count += 1
                 stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19]
                 raw_filename = raw_dir / f"auto_{stamp}_conf{int(trigger_conf*100)}.jpg"
                 debug_filename = debug_dir / f"auto_{stamp}_conf{int(trigger_conf*100)}_annotated.jpg"
 
-                # Приводим к эталонному разрешению датасета 2354x1080
                 if clean_frame.shape[1] != target_w or clean_frame.shape[0] != target_h:
                     save_raw = cv2.resize(clean_frame, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
                 else:
@@ -219,9 +295,9 @@ def main():
                 cv2.imwrite(str(raw_filename), save_raw, [cv2.IMWRITE_JPEG_QUALITY, 95])
                 cv2.imwrite(str(debug_filename), annotated_frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
 
-                last_notify_text = f"AUTO -> clean_photos ({target_w}x{target_h}, {int(trigger_conf*100)}%)"
+                last_notify_text = f"AUTO-SNAP -> clean_photos ({int(trigger_conf*100)}%)"
                 notify_until = time.time() + 1.8
-                print(f"[+] Снимок сохранен в clean_photos: {raw_filename.name} ({target_w}x{target_h})")
+                print(f"[+] Авто-снимок сохранен в clean_photos: {raw_filename.name}")
 
             # 5. Расчет FPS
             curr_time = time.time()
@@ -232,16 +308,15 @@ def main():
                 fps_list.pop(0)
             avg_fps = sum(fps_list) / len(fps_list)
 
-            # 6. Верхняя информационная плашка
-            mode_text = "CENTER 960x960" if center_crop else "FULLSCREEN"
+            # 6. Информационная плашка
             snap_text = f"AUTO-SNAP: ON ({snap_count})" if auto_snap else "AUTO-SNAP: OFF [S]"
             snap_color = (0, 255, 255) if auto_snap else (180, 180, 180)
             targets_count = len(boxes) if boxes is not None else 0
 
-            # Строка 1: Основные метрики
+            # Строка 1
             cv2.putText(
                 annotated_frame,
-                f"FPS: {avg_fps:.1f} | Inf: {inf_time_ms:.1f}ms | Conf: {conf_val:.2f} | {mode_text} | Targets: {targets_count}",
+                f"FPS: {avg_fps:.1f} | Inf: {inf_time_ms:.1f}ms | Conf: {conf_val:.2f} | {mode_desc} | Targets: {targets_count}",
                 (20, 35),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.75,
@@ -250,10 +325,10 @@ def main():
                 cv2.LINE_AA
             )
 
-            # Строка 2: Статус авто-снимков
+            # Строка 2
             cv2.putText(
                 annotated_frame,
-                f"{snap_text} | Save: {target_w}x{target_h} -> clean_photos | Space: Snap",
+                f"{snap_text} | Save: {target_w}x{target_h} -> clean_photos | [W] Mode | Space: Snap",
                 (20, 70),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.62,
@@ -277,18 +352,24 @@ def main():
 
             cv2.imshow(win_name, annotated_frame)
 
-            # 7. Обработка клавиш
+            # 7. Клавиши управления
             key = cv2.waitKey(1) & 0xFF
             if key in (27, ord('q'), ord('Q')):
                 break
-            elif key in (ord('c'), ord('C')):
-                center_crop = not center_crop
-                print(f"[Режим] Захват: {'ЦЕНТР 960x960' if center_crop else 'ВЕСЬ ЭКРАН'}")
+            elif key in (ord('w'), ord('W')):
+                # Переключение режимов: window -> center -> fullscreen -> window
+                if capture_mode == "window":
+                    capture_mode = "center"
+                elif capture_mode == "center":
+                    capture_mode = "fullscreen"
+                else:
+                    capture_mode = "window"
+                print(f"[Режим изменен] Захват: {capture_mode}")
             elif key in (ord('s'), ord('S')):
                 auto_snap = not auto_snap
                 status = "ВКЛЮЧЕН" if auto_snap else "ВЫКЛЮЧЕН"
-                print(f"[Авто-снимки] Режим авто-снимков в clean_photos: {status}")
-            elif key == 32:  # Пробел - ручной снимок
+                print(f"[Авто-снимки] Режим авто-снимков: {status}")
+            elif key == 32:  # Пробел
                 snap_count += 1
                 stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19]
                 raw_filename = raw_dir / f"manual_{stamp}.jpg"
@@ -301,9 +382,9 @@ def main():
 
                 cv2.imwrite(str(raw_filename), save_raw, [cv2.IMWRITE_JPEG_QUALITY, 95])
                 cv2.imwrite(str(debug_filename), annotated_frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
-                last_notify_text = f"MANUAL -> clean_photos ({target_w}x{target_h})"
+                last_notify_text = f"MANUAL SNAP -> clean_photos ({target_w}x{target_h})"
                 notify_until = time.time() + 1.8
-                print(f"[+] Ручной снимок сохранен в clean_photos: {raw_filename.name} ({target_w}x{target_h})")
+                print(f"[+] Ручной снимок сохранен в clean_photos: {raw_filename.name}")
             elif key in (ord('+'), ord('=')):
                 conf_val = min(0.95, round(conf_val + 0.05, 2))
                 print(f"[Настройка] Confidence: {conf_val}")
