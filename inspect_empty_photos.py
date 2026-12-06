@@ -2,18 +2,19 @@
 """Интерактивная проверка и удаление пустых фото с помощью свежей модели YOLO11s.
 
 Что делает:
-  1. Свежая модель (YOLO11s на 960px) на высокой скорости сканирует все фото в clean_photos.
+  1. Свежая модель (YOLO11s на 960px) сканирует все фото в clean_photos.
   2. Находит все подозрительные кадры, где сетка НЕ нашла ни одного врага/головы.
-  3. Создает удобную HTML-галерею (empty_photos_gallery.html) с превью всех пустых фото и их именами.
+  3. Создает наглядную HTML-галерею (empty_photos_gallery.html).
   4. Запускает интерактивное окно проверки:
-     - Показывает фото на экране крупно
-     - Нажимаешь [D] или [Delete] -> фото моментально удаляется
-     - Нажимаешь [Пробел] или [->] -> фото остаётся в датасете
-     - Нажимаешь [Q] -> выход
+     - [D] или [Delete]  -> УДАЛИТЬ это фото (переместить в _deleted_photos)
+     - [U] или [Z]       -> ОТКАТ / ВОССТАНОВИТЬ последнее удаленное фото!
+     - [Пробел] или [->] -> ОСТАВИТЬ фото в датасете
+     - [<-] (Влево)      -> Вернуться к предыдущему фото (с авто-восстановлением)
+     - [Q]               -> Выход
 
 Запуск:
   python inspect_empty_photos.py
-  python inspect_empty_photos.py --dir "C:\\Users\\Timur\\Desktop\\clean_photos" --imgsz 960
+  python inspect_empty_photos.py --restore   (вернуть ВСЕ удаленные фото обратно)
 """
 import argparse
 import os
@@ -65,6 +66,33 @@ def find_latest_best_model():
         if exp.exists():
             return exp
     return None
+
+
+def restore_all_deleted_photos(photos_dir: Path):
+    trash_dir = photos_dir / "_deleted_photos"
+    if not trash_dir.exists():
+        print(f"Папка {trash_dir} не найдена. Удаленных фото нет.")
+        return
+
+    files_to_restore = list(trash_dir.iterdir())
+    if not files_to_restore:
+        print("Папка корзины пуста.")
+        return
+
+    print("=" * 70)
+    print(f"ВОССТАНОВЛЕНИЕ ВСЕХ УДАЛЕННЫХ ФОТО ИЗ {trash_dir.name}")
+    print("=" * 70)
+
+    restored = 0
+    for f in files_to_restore:
+        dest = photos_dir / f.name
+        try:
+            shutil.move(str(f), str(dest))
+            restored += 1
+        except Exception as e:
+            print(f"Ошибка при восстановлении {f.name}: {e}")
+
+    print(f"\n[УСПЕШНО] Восстановлено {restored} файлов обратно в {photos_dir.resolve()}!")
 
 
 def generate_html_gallery(empty_photos: list, html_out: Path):
@@ -182,21 +210,21 @@ def interactive_opencv_review(empty_photos: list, photos_dir: Path):
         print("[-] opencv-python не найден, интерактивный просмотрщик пропущен.")
         return
 
-    # Корзина для удаленных создается на ТОМ ЖЕ диске, где лежат сами фото!
     trash_dir = photos_dir / "_deleted_photos"
     trash_dir.mkdir(parents=True, exist_ok=True)
 
-    print("\n" + "=" * 70)
-    print("      ИНТЕРАКТИВНОЕ ОКНО ПРОВЕРКИ ПУСТЫХ ФОТО")
-    print("=" * 70)
+    print("\n" + "=" * 75)
+    print("      ИНТЕРАКТИВНОЕ ОКНО ПРОВЕРКИ ПУСТЫХ ФОТО С ОТКАТОМ (UNDO)")
+    print("=" * 75)
     print("Управление клавишами:")
     print("  [D] или [Delete]     - УДАЛИТЬ это фото (переместить в _deleted_photos)")
+    print("  [U] или [Z]          - ОТКАТ / ВОССТАНОВИТЬ последнее удаленное фото!")
     print("  [Пробел] или [->]    - ОСТАВИТЬ фото и перейти к следующему")
-    print("  [<-] (Стрелка влево) - Вернуться назад")
+    print("  [<-] (Стрелка влево) - Вернуться назад к предыдущему фото")
     print("  [Q] или [Esc]        - Завершить просмотр")
-    print("=" * 70 + "\n")
+    print("=" * 75 + "\n")
 
-    win_name = "Проверка пустых фото (D = Удалить | Пробел = Оставить | Q = Выход)"
+    win_name = "Проверка пустых фото (D = Удалить | U/Z = Откат | Пробел = Оставить | Q = Выход)"
     cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(win_name, 1280, 720)
 
@@ -204,11 +232,20 @@ def interactive_opencv_review(empty_photos: list, photos_dir: Path):
     deleted_count = 0
     kept_count = 0
 
+    # История действий для отката: список словарей {action, path, dest, idx}
+    action_history = []
+    notify_text = ""
+
     while 0 <= idx < len(empty_photos):
         p = empty_photos[idx]
+
+        # Если фото было перемещено в корзину (например, при откате шагов вперед), проверим наличие
         if not p.exists():
-            idx += 1
-            continue
+            # Проверим, вдруг оно лежит в корзине
+            candidate_trash = trash_dir / p.name
+            if candidate_trash.exists():
+                idx += 1
+                continue
 
         im = cv2.imread(str(p))
         if im is None:
@@ -219,24 +256,58 @@ def interactive_opencv_review(empty_photos: list, photos_dir: Path):
         display = im.copy()
 
         # Верхняя информационная полоса
-        cv2.rectangle(display, (0, 0), (w, 80), (20, 20, 25), -1)
+        cv2.rectangle(display, (0, 0), (w, 85), (20, 20, 25), -1)
         header_text = f"[{idx + 1}/{len(empty_photos)}] {p.name} ({w}x{h})"
-        cv2.putText(display, header_text, (25, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 255), 2, cv2.LINE_AA)
+        cv2.putText(display, header_text, (25, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (0, 255, 255), 2, cv2.LINE_AA)
 
-        controls_text = "[D] / [Del] - УДАЛИТЬ  |  [Пробел] / [->] - ОСТАВИТЬ  |  [Q] - Выход"
-        cv2.putText(display, controls_text, (25, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2, cv2.LINE_AA)
+        controls_text = "[D] / [Del] - УДАЛИТЬ   |   [U] / [Z] - ОТКАТ НАЗАД   |   [Пробел] - ОСТАВИТЬ   |   [Q] - Выход"
+        cv2.putText(display, controls_text, (25, 68), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 0), 2, cv2.LINE_AA)
 
-        # Центр кадра (красная пометка)
+        # Центр кадра
         cv2.putText(display, "СЕТКА НЕ НАШЛА ЦЕЛЕЙ", (w // 2 - 250, h // 2), cv2.FONT_HERSHEY_SIMPLEX, 1.3, (0, 0, 255), 3, cv2.LINE_AA)
+
+        # Уведомление об откате
+        if notify_text:
+            cv2.putText(display, notify_text, (w // 2 - 200, h // 2 + 60), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 255), 2, cv2.LINE_AA)
 
         cv2.imshow(win_name, display)
 
         key = cv2.waitKey(0) & 0xFF
+        notify_text = ""
 
         if key in (27, ord('q'), ord('Q')):
             print("\nПросмотр прерван пользователем.")
             break
-        elif key in (ord('d'), ord('D'), 127, 8):  # D, Delete, Backspace
+
+        # ОТКАТ (Клавиша U, Z или Ctrl+Z)
+        elif key in (ord('u'), ord('U'), ord('z'), ord('Z'), 26):
+            if action_history:
+                last_act = action_history.pop()
+                last_p = last_act["path"]
+                last_idx = last_act["idx"]
+
+                if last_act["action"] == "delete":
+                    last_dest = last_act["dest"]
+                    try:
+                        shutil.move(str(last_dest), str(last_p))
+                        json_dest = trash_dir / last_p.with_suffix(".json").name
+                        if json_dest.exists():
+                            shutil.move(str(json_dest), str(last_p.with_suffix(".json")))
+                        deleted_count = max(0, deleted_count - 1)
+                        notify_text = f"[ОТКАТ] ВОССТАНОВЛЕНО: {last_p.name}"
+                        print(f"  [↺ ОТКАТ] Восстановлено: {last_p.name}")
+                    except Exception as e:
+                        print(f"  [-] Ошибка при откате {last_p.name}: {e}")
+                elif last_act["action"] == "keep":
+                    kept_count = max(0, kept_count - 1)
+                    notify_text = f"[ОТКАТ] Возврат к: {last_p.name}"
+
+                idx = last_idx
+            else:
+                print("  [!] История пуста, откатывать нечего.")
+
+        # УДАЛЕНИЕ (Клавиша D, Delete, Backspace)
+        elif key in (ord('d'), ord('D'), 127, 8):
             dest = trash_dir / p.name
             try:
                 shutil.move(str(p), str(dest))
@@ -244,45 +315,73 @@ def interactive_opencv_review(empty_photos: list, photos_dir: Path):
                 if json_p.exists():
                     shutil.move(str(json_p), str(trash_dir / json_p.name))
                 deleted_count += 1
+                action_history.append({"action": "delete", "path": p, "dest": dest, "idx": idx})
                 print(f"  [X] УДАЛЕНО: {p.name}")
             except Exception as e:
                 print(f"  [-] Ошибка при удалении {p.name}: {e}")
             idx += 1
-        elif key in (32, 83, 100):  # Пробел или стрелка вправо
+
+        # ОСТАВИТЬ (Пробел или стрелка вправо)
+        elif key in (32, 83, 100):
             kept_count += 1
+            action_history.append({"action": "keep", "path": p, "dest": None, "idx": idx})
             print(f"  [OK] ОСТАВЛЕНО: {p.name}")
             idx += 1
-        elif key == 81:  # Стрелка влево
-            idx = max(0, idx - 1)
+
+        # НАЗАД (Стрелка влево)
+        elif key == 81:
+            if action_history:
+                # Если предыдущее действие было удалением, стрелка влево автоматически восстанавливает
+                last_act = action_history.pop()
+                if last_act["action"] == "delete":
+                    last_p = last_act["path"]
+                    last_dest = last_act["dest"]
+                    try:
+                        shutil.move(str(last_dest), str(last_p))
+                        json_dest = trash_dir / last_p.with_suffix(".json").name
+                        if json_dest.exists():
+                            shutil.move(str(json_dest), str(last_p.with_suffix(".json")))
+                        deleted_count = max(0, deleted_count - 1)
+                        print(f"  [↺ ВЕРНУЛИСЬ НАЗАД] Восстановлено: {last_p.name}")
+                    except Exception as e:
+                        pass
+                idx = last_act["idx"]
+            else:
+                idx = max(0, idx - 1)
         else:
             idx += 1
 
     cv2.destroyAllWindows()
     print("\n" + "=" * 70)
     print(" ИТОГИ ПРОВЕРКИ:")
-    print(f"  * Удалено пустых фото:   {deleted_count}")
-    print(f"  * Оставлено в датасете:  {kept_count}")
-    print(f"  * Удаленные лежат в:     {trash_dir.resolve()}")
+    print(f"  * Всего удалено пустых фото:  {deleted_count}")
+    print(f"  * Оставлено в датасете:       {kept_count}")
+    print(f"  * Папка с удаленными фото:    {trash_dir.resolve()}")
     print("=" * 70)
 
 
 def main():
-    p = argparse.ArgumentParser(description="Инспекция и удаление пустых фото")
+    p = argparse.ArgumentParser(description="Инспекция и удаление пустых фото с откатом")
     p.add_argument("--dir", help="папка clean_photos")
     p.add_argument("--model", help="путь к best.pt")
     p.add_argument("--imgsz", type=int, default=960)
     p.add_argument("--conf", type=float, default=0.35)
+    p.add_argument("--restore", action="store_true", help="восстановить ВСЕ ранее удаленные фото обратно")
     args = p.parse_args()
 
     photos_dir = Path(args.dir) if args.dir else get_default_photos_dir()
     if not photos_dir.exists():
         sys.exit(f"Ошибка: папка {photos_dir} не найдена!")
 
-    cached_list_file = photos_dir / "empty_photos_list.txt"
+    # Режим полного восстановления
+    if args.restore:
+        restore_all_deleted_photos(photos_dir)
+        return
 
+    cached_list_file = photos_dir / "empty_photos_list.txt"
     empty_photos = []
 
-    # Проверяем, есть ли уже сохраненный список от недавнего сканирования
+    # Чтение из кэша недавнего сканирования
     if cached_list_file.exists():
         try:
             lines = cached_list_file.read_text(encoding="utf-8").splitlines()
@@ -292,7 +391,7 @@ def main():
                     empty_photos.append(candidate)
             if empty_photos:
                 print(f"[+] Найден готовый список недавнего сканирования ({len(empty_photos)} пустых фото)!")
-                print("Пропускаем долгое повторное сканирование на GPU...")
+                print("Пропускаем повторное сканирование на GPU...")
         except Exception:
             empty_photos = []
 
@@ -334,7 +433,6 @@ def main():
         print(f"  * Фото с врагами и головами: {found_targets_count}")
         print(f"  * Подозреваемых пустых фото: {len(empty_photos)}")
 
-        # Сохраняем кэш списка, чтобы при сбое не сканировать заново
         try:
             cached_list_file.write_text("\n".join(str(p.resolve()) for p in empty_photos), encoding="utf-8")
         except Exception:
@@ -344,17 +442,17 @@ def main():
         print("\nПоздравляем! Пустых фото не найдено, во всех кадрах есть враги!")
         return
 
-    # 1. Генерируем красивую HTML-галерею
+    # 1. Генерируем HTML-галерею
     html_path = photos_dir / "empty_photos_gallery.html"
     generate_html_gallery(empty_photos, html_path)
 
-    # 2. Открываем HTML-галерею в браузере
+    # 2. Открываем в браузере
     try:
         webbrowser.open(html_path.resolve().as_uri())
     except Exception:
         pass
 
-    # 3. Запускаем интерактивный просмотр с кнопками D и Пробел
+    # 3. Интерактивный просмотр с откатом
     interactive_opencv_review(empty_photos, photos_dir)
 
 
