@@ -66,7 +66,8 @@ def parse_model_list(model_arg: str):
 
 
 def train_single_model(model_path: str, data: str, imgsz: int, epochs: int,
-                       patience: int, batch: int, name_prefix: str) -> Path:
+                       patience: int, batch: int, name_prefix: str,
+                       multi_scale: bool = False) -> Path:
     base_name = Path(model_path).stem
     run_name = f"{name_prefix}_{base_name}_{imgsz}"
 
@@ -74,13 +75,16 @@ def train_single_model(model_path: str, data: str, imgsz: int, epochs: int,
     if batch == -1:
         if imgsz >= 800:
             actual_batch = DEFAULT_BATCH_960.get(model_path, 8)
+            # При multi_scale размер кадра может вырастать до 1.5x (до 1440px), уменьшаем батч
+            if multi_scale:
+                actual_batch = max(2, actual_batch // 2)
         else:
             actual_batch = 16
     else:
         actual_batch = batch
 
     print("\n" + "=" * 70)
-    print(f" НАЧАЛО ОБУЧЕНИЯ: {base_name.upper()} (imgsz={imgsz}, batch={actual_batch}, epochs={epochs})")
+    print(f" НАЧАЛО ОБУЧЕНИЯ: {base_name.upper()} (imgsz={imgsz}, batch={actual_batch}, epochs={epochs}, multi_scale={multi_scale})")
     print("=" * 70)
 
     model = YOLO(model_path)
@@ -90,6 +94,7 @@ def train_single_model(model_path: str, data: str, imgsz: int, epochs: int,
         epochs=epochs,
         patience=patience,
         batch=actual_batch,
+        multi_scale=multi_scale,
         cos_lr=True,
         close_mosaic=10,
         project="runs",
@@ -113,12 +118,14 @@ def main():
     p.add_argument("--batch", type=int, default=-1, help="размер батча (-1 = автоподбор под 1660 Ti)")
     p.add_argument("--epochs", type=int, default=150, help="максимум эпох")
     p.add_argument("--patience", type=int, default=30, help="early stopping (эпох без улучшений)")
+    p.add_argument("--multi_scale", action="store_true", help="мультимасштабное обучение (+/- 50% размера)")
     p.add_argument("--name", default="cs_v2", help="префикс имени прогона")
     args = p.parse_args()
 
     models_to_train = parse_model_list(args.model)
     print(f"Список моделей для обучения: {', '.join(models_to_train)}")
     print(f"Разрешение входного изображения (imgsz): {args.imgsz}")
+    print(f"Multi-scale: {args.multi_scale}")
 
     trained_bests = []
     for m in models_to_train:
@@ -130,6 +137,7 @@ def main():
             patience=args.patience,
             batch=args.batch,
             name_prefix=args.name,
+            multi_scale=args.multi_scale,
         )
         trained_bests.append(best_path)
 
