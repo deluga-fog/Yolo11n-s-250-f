@@ -8,6 +8,7 @@ set TEMP=%WORK%\temp
 set TMP=%WORK%\temp
 set PIP_CACHE_DIR=%WORK%\pip-cache
 set PY=python
+set IMGSZ=960
 
 echo [1/5] Downloading scripts...
 if exist repo rmdir /s /q repo
@@ -25,12 +26,12 @@ echo [2/5] Checking packages and CUDA...
 echo [3/5] Building dataset...
 %PY% prepare_dataset.py "C:\Users\Timur\Desktop\clean_photos" dataset_v2 35 || goto fail
 
-echo [4/5] Training...
-%PY% train.py --data dataset_v2/data.yaml || goto fail
+echo [4/5] Training (imgsz=%IMGSZ%)...
+%PY% train.py --data dataset_v2/data.yaml --imgsz %IMGSZ% || goto fail
 
-echo [5/5] Exporting int8...
+echo [5/5] Exporting int8 (imgsz=%IMGSZ%)...
 set /p BEST=<last_run.txt
-%PY% export_int8.py --model "%BEST%" --data dataset_v2/data.yaml || goto fail
+%PY% export_int8.py --model "%BEST%" --data dataset_v2/data.yaml --imgsz %IMGSZ% || goto fail
 
 echo DONE. Model: %BEST%
 goto end

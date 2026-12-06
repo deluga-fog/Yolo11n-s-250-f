@@ -69,10 +69,9 @@ def main():
     conv.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS_INT8]
     conv.inference_input_type = tf.int8      # <- вход int8: дружит с Hexagon NPU
     conv.inference_output_type = tf.float32  # выход float: проще decode+NMS в приложении
-    full_path = weights / (Path(args.model).stem + "_int8_full.tflite")
-    full_path.write_bytes(conv.convert())
+    anchors = (args.imgsz // 8) ** 2 + (args.imgsz // 16) ** 2 + (args.imgsz // 32) ** 2
     print("Полный int8 сохранён:", full_path)
-    print("Выход модели 1x8x8400 БЕЗ NMS: transpose -> порог по confidence -> NMS в приложении.")
+    print(f"Выход модели 1x8x{anchors} (для imgsz={args.imgsz}) БЕЗ NMS: transpose -> порог по confidence -> NMS в приложении.")
 
 
 if __name__ == "__main__":
