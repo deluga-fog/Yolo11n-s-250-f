@@ -1,0 +1,4 @@
+ultralytics>=8.3
+# Опционально, для полного int8 (int8-вход) под Hexagon NPU:
+# tensorflow>=2.16
+# Альтернатива: qai-hub (компиляция под Snapdragon в облаке Qualcomm)

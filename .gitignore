@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.DS_Store
+
+# артефакты обучения и датасеты — в релизы, не в git
+runs/
+dataset_v2/
+datasets/
+*.pt
+*.tflite
+*.onnx
+*_saved_model/
