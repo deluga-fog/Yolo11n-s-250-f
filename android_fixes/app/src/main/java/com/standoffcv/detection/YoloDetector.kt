@@ -34,7 +34,7 @@ class YoloDetector(
     context: Context,
     private val modelName: String = "yolo11n_int8.tflite",
     private val inputSize: Int = 640,
-    private val confThreshold: Float = 0.25f,
+    private val confThreshold: Float = 0.30f),
     private val nmsThreshold: Float = 0.45f,
     /**
      * Позволяет собрать детектор на конкретном бэкенде, минуя настройки.

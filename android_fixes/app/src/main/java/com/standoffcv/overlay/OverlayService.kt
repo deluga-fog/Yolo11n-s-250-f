@@ -163,7 +163,7 @@ class OverlayService : Service() {
         yoloDetector = YoloDetector(
             context = this,
             modelName = modelName,
-            confThreshold = prefs.getFloat("conf_threshold", 0.20f),
+            confThreshold = prefs.getFloat("conf_threshold", 0.30f),
             nmsThreshold = prefs.getFloat("nms_threshold", 0.45f)
         )
     }
