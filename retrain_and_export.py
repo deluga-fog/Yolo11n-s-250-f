@@ -69,7 +69,7 @@ def main():
     # 4. Экспорт QNN IR 13
     step3_ok = run_step(
         "[3/4] Экспорт в Qualcomm QNN (Snapdragon 8 Elite, HTP v81, IR 13)...",
-        [PYTHON_EXE, "export_qnn.py", "--imgsz", "960", "--htp", "79"]
+        [PYTHON_EXE, "export_qnn.py", "--imgsz", "960", "--htp", "81"]
     )
     if not step3_ok:
         input("\nНажми Enter для выхода...")

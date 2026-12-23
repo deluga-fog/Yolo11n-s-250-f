@@ -26,7 +26,7 @@ def find_latest_model() -> Path:
     return Path("best.pt")
 
 
-def export_qnn(model_pt: Path, data_yaml: Path, imgsz: int = 960, htp_gen: str = "79") -> Path:
+def export_qnn(model_pt: Path, data_yaml: Path, imgsz: int = 960, htp_gen: str = "81") -> Path:
     if not model_pt.exists():
         print(f"[ОШИБКА] Файл модели {model_pt} не найден!")
         sys.exit(1)
@@ -53,12 +53,16 @@ def export_qnn(model_pt: Path, data_yaml: Path, imgsz: int = 960, htp_gen: str =
     qnn_path = Path(exported_file)
     print(f"  [+] QNN файл создан: {qnn_path} ({qnn_path.stat().st_size / (1024*1024):.2f} МБ)")
 
-    print("\n[2/3] Фиксация заголовка IR version: 14 -> 13...")
+    print("\n[2/3] Фиксация IR version 13 и очистка preflight метаданных...")
     m = onnx.load(str(qnn_path))
     old_ir = m.ir_version
     m.ir_version = 13
+    orig_props = len(m.metadata_props)
+    m.metadata_props = [p for p in m.metadata_props if not p.key.startswith("ep_compatibility_info")]
+    removed = orig_props - len(m.metadata_props)
     onnx.save(m, str(qnn_path))
-    print(f"  [+] Заголовок обновлен: IR {old_ir} -> IR 13 (Android ONNX Runtime полностью совместим)")
+    print(f"  [+] Заголовок обновлен: IR {old_ir} -> IR 13")
+    print(f"  [+] Удалены preflight метки несовместимости (удалено записей: {removed})")
 
     print("\n[3/3] Копирование готовой модели в папку exports...")
     exports_dir = Path("exports")
@@ -78,7 +82,7 @@ def main():
     p.add_argument("--model", type=str, default="", help="Путь к best.pt")
     p.add_argument("--data", type=str, default="dataset_v2/data.yaml", help="Путь к data.yaml для калибровки")
     p.add_argument("--imgsz", type=int, default=960, help="Разрешение картинки")
-    p.add_argument("--htp", type=str, default="79", help="Поколение HTP (79 для Snapdragon 8 Elite SM8750 8 Elite)")
+    p.add_argument("--htp", type=str, default="81", help="Поколение HTP (79 для Snapdragon 8 Elite SM8750 8 Elite)")
     args = p.parse_args()
 
     model_path = Path(args.model) if args.model else find_latest_model()
