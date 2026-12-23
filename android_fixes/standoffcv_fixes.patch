@@ -1,0 +1,729 @@
+diff --git a/app/src/main/java/com/standoffcv/detection/LegacyDetector.kt b/app/src/main/java/com/standoffcv/detection/LegacyDetector.kt
+index e5e08c4..db41970 100644
+--- a/app/src/main/java/com/standoffcv/detection/LegacyDetector.kt
++++ b/app/src/main/java/com/standoffcv/detection/LegacyDetector.kt
+@@ -59,9 +59,7 @@ internal class LegacyDetector(
+         val model: MappedByteBuffer? = try {
+             val modelFile = ModelStore.materialize(context, modelName)
+                 ?: throw IllegalStateException("Model asset not found: $modelName")
+-            FileInputStream(modelFile).channel.use { channel ->
+-                channel.map(FileChannel.MapMode.READ_ONLY, 0, channel.size())
+-            }
++            ModelStore.materializeMapped(context, modelName)
+         } catch (e: Exception) {
+             Log.e(TAG, "Failed to map model file: $modelName", e)
+             null
+@@ -304,7 +302,7 @@ internal class LegacyDetector(
+         originalHeight: Int
+     ) {
+         // Some exports return normalized coords 0..1, some return pixels 0..640.
+-        val scaleCoord = if (max(max(rawCx, rawCy), max(rawW, rawH)) <= 2f) inputSize.toFloat() else 1f
++        val scaleCoord = if (rawCx <= 2f && rawCy <= 2f && rawW <= 2f && rawH <= 2f) inputSize.toFloat() else 1f
+ 
+         val cx = rawCx * scaleCoord
+         val cy = rawCy * scaleCoord
+diff --git a/app/src/main/java/com/standoffcv/detection/ModelStore.kt b/app/src/main/java/com/standoffcv/detection/ModelStore.kt
+index f21398c..270d7c3 100644
+--- a/app/src/main/java/com/standoffcv/detection/ModelStore.kt
++++ b/app/src/main/java/com/standoffcv/detection/ModelStore.kt
+@@ -3,7 +3,10 @@ package com.standoffcv.detection
+ import android.content.Context
+ import android.util.Log
+ import java.io.File
++import java.io.FileInputStream
+ import java.io.IOException
++import java.nio.MappedByteBuffer
++import java.nio.channels.FileChannel
+ 
+ /**
+  * Готовит файл модели на диске.
+@@ -18,7 +21,8 @@ object ModelStore {
+ 
+     /**
+      * Возвращает готовый файл модели или null, если что-то пошло не так.
+-     * Копирование происходит только если файла нет или его размер отличается.
++     * Если файл уже существует и не пустой (в том числе подложен вручную),
++     * не перезаписываем его из assets.
+      */
+     fun materialize(context: Context, assetName: String): File? {
+         return try {
+@@ -29,9 +33,9 @@ object ModelStore {
+             }
+ 
+             val target = File(dir, assetName)
+-            val assetSize = assetSize(context, assetName)
+ 
+-            if (target.exists() && (assetSize <= 0L || target.length() == assetSize)) {
++            // Если файл уже есть и не пустой, используем его (позволяет подменять модели без перезатирания)
++            if (target.exists() && target.length() > 0L) {
+                 return target
+             }
+ 
+@@ -47,9 +51,25 @@ object ModelStore {
+         }
+     }
+ 
++    /**
++     * Тот же файл модели, но как MappedByteBuffer — так его ждёт Interpreter
++     * из tensorflow-lite (запасной Kotlin-путь). Раньше это делал FileUtil из
++     * tensorflow-lite-support; библиотеку убрали, поэтому mmap здесь свой.
++     */
++    fun materializeMapped(context: Context, assetName: String): MappedByteBuffer? {
++        val file = materialize(context, assetName) ?: return null
++        return try {
++            FileInputStream(file).use { stream ->
++                stream.channel.map(FileChannel.MapMode.READ_ONLY, 0, file.length())
++            }
++        } catch (e: Exception) {
++            Log.e(TAG, "Не удалось отобразить модель $assetName в память", e)
++            null
++        }
++    }
++
+     private fun assetSize(context: Context, assetName: String): Long {
+         return try {
+-            // Работает, если ассет не сжат (в build.gradle стоит noCompress tflite).
+             context.assets.openFd(assetName).use { it.length }
+         } catch (e: IOException) {
+             -1L
+diff --git a/app/src/main/java/com/standoffcv/detection/NativeBridge.kt b/app/src/main/java/com/standoffcv/detection/NativeBridge.kt
+index 76fff2c..9f8685e 100644
+--- a/app/src/main/java/com/standoffcv/detection/NativeBridge.kt
++++ b/app/src/main/java/com/standoffcv/detection/NativeBridge.kt
+@@ -17,7 +17,7 @@ import java.nio.FloatBuffer
+  *   flags — бит 0: «враг» (только для кастомной 4-классовой модели),
+  *           бит 1: модель кастомная (T/CT/T-Head/CT-Head).
+  *
+- * Формат меты (FloatBuffer, 8 float): hudR, hudG, hudB, preMs, infMs, postMs, totalMs, team.
++ * Формат меты (FloatBuffer, 24 float): hudR, hudG, hudB, preMs, infMs, postMs, totalMs, ...
+  */
+ object NativeBridge {
+ 
+@@ -41,8 +41,10 @@ object NativeBridge {
+     /** Сколько float на одну детекцию. */
+     const val FLOATS_PER_DETECTION = 7
+ 
+-    /** Сколько float в мете. */
+-    const val META_FLOATS = 8
++    /** Сколько float в мете (должно быть >= 20 для совместимости с C++). */
++    const val META_FLOATS = 24
++
++    const val META_OUT_SIZE = 18
+ 
+     /** Бит «враг». */
+     const val FLAG_ENEMY = 1
+@@ -60,25 +62,18 @@ object NativeBridge {
+     }
+ 
+     // Буферы переиспользуются между кадрами: аллокаций на кадр нет.
+-    internal val resultsBuffer: FloatBuffer = ByteBuffer
++    internal val resultsBytes: ByteBuffer = ByteBuffer
+         .allocateDirect(MAX_DETECTIONS * FLOATS_PER_DETECTION * 4)
+         .order(ByteOrder.nativeOrder())
+-        .asFloatBuffer()
+ 
+-    internal val metaBuffer: FloatBuffer = ByteBuffer
++    internal val resultsBuffer: FloatBuffer = resultsBytes.asFloatBuffer()
++
++    internal val metaBytes: ByteBuffer = ByteBuffer
+         .allocateDirect(META_FLOATS * 4)
+         .order(ByteOrder.nativeOrder())
+-        .asFloatBuffer()
+-
+-    /**
+-     * Прогоняет кадр через нативное ядро. Синхронизировано, потому что буферы
+-     * результатов общие на весь процесс.
+-     */
+-    /**
+-     * Замер чистого инференса на текущем бэкенде.
+-     *
+-     * @return `[avg, min, max]` в миллисекундах или `null`, если замер не удался.
+-     */
++
++    internal val metaBuffer: FloatBuffer = metaBytes.asFloatBuffer()
++
+     @Synchronized
+     internal fun benchmark(handle: Long, iterations: Int = 15): FloatArray? {
+         if (handle == 0L) return null
+@@ -91,18 +86,24 @@ object NativeBridge {
+         frame: FrameBuffer,
+         confThreshold: Float,
+         nmsThreshold: Float
+-    ): Int = nativeDetect(
+-        handle,
+-        frame.data,
+-        frame.width,
+-        frame.height,
+-        frame.rowStride,
+-        frame.pixelStride,
+-        confThreshold,
+-        nmsThreshold,
+-        resultsBuffer,
+-        metaBuffer
+-    )
++    ): Int {
++        resultsBytes.rewind()
++        resultsBuffer.rewind()
++        metaBytes.rewind()
++        metaBuffer.rewind()
++        return nativeDetect(
++            handle,
++            frame.data,
++            frame.width,
++            frame.height,
++            frame.rowStride,
++            frame.pixelStride,
++            confThreshold,
++            nmsThreshold,
++            resultsBytes,
++            metaBytes
++        )
++    }
+ 
+     @JvmStatic
+     external fun nativeCreate(
+@@ -130,8 +131,8 @@ object NativeBridge {
+         pixelStride: Int,
+         confThreshold: Float,
+         nmsThreshold: Float,
+-        results: FloatBuffer,
+-        meta: FloatBuffer
++        results: ByteBuffer,
++        meta: ByteBuffer
+     ): Int
+ 
+     @JvmStatic
+diff --git a/app/src/main/java/com/standoffcv/detection/YoloDetector.kt b/app/src/main/java/com/standoffcv/detection/YoloDetector.kt
+index 75348f5..c1d33f6 100644
+--- a/app/src/main/java/com/standoffcv/detection/YoloDetector.kt
++++ b/app/src/main/java/com/standoffcv/detection/YoloDetector.kt
+@@ -106,6 +106,8 @@ class YoloDetector(
+     @Volatile private var qnnHudG = 0f
+     @Volatile private var qnnHudB = 0f
+ 
++    @Volatile private var framesProcessed: Long = 0L
++
+     @Volatile
+     private var backendName: String = "CPU"
+ 
+@@ -253,6 +255,19 @@ class YoloDetector(
+         }
+     }
+ 
++    private fun readMeta() {
++        val meta = NativeBridge.metaBuffer
++        meta.rewind()
++        hudR = meta.get(0)
++        hudG = meta.get(1)
++        hudB = meta.get(2)
++        lastPreprocessMs = meta.get(3).toDouble()
++        lastInferenceMs = meta.get(4).toDouble()
++        lastPostprocessMs = meta.get(5).toDouble()
++        lastTotalMs = meta.get(6).toDouble()
++        hudTeam = if (hudB > hudR + 25f) "teammate" else "enemy"
++    }
++
+     private fun backendToNative(mode: String): Int = when (mode) {
+         "nnapi_accel" -> NativeBridge.BACKEND_NNAPI_ACCEL
+         "nnapi_compat" -> NativeBridge.BACKEND_NNAPI_COMPAT
+@@ -276,18 +291,10 @@ class YoloDetector(
+         val count = NativeBridge.detect(
+             handle, frame, confThreshold, nmsThreshold
+         )
++        framesProcessed++
++        readMeta()
+         if (count <= 0) return emptyList()
+ 
+-        val meta = NativeBridge.metaBuffer
+-        hudR = meta.get(0)
+-        hudG = meta.get(1)
+-        hudB = meta.get(2)
+-        lastPreprocessMs = meta.get(3).toDouble()
+-        lastInferenceMs = meta.get(4).toDouble()
+-        lastPostprocessMs = meta.get(5).toDouble()
+-        lastTotalMs = meta.get(6).toDouble()
+-        hudTeam = if (hudB > hudR + 25f) "teammate" else "enemy"
+-
+         val results = NativeBridge.resultsBuffer
+         val out = ArrayList<DetectionResult>(count)
+         for (i in 0 until count) {
+diff --git a/app/src/main/java/com/standoffcv/monitor/ThermalMonitor.kt b/app/src/main/java/com/standoffcv/monitor/ThermalMonitor.kt
+deleted file mode 100644
+index 49cd1b0..0000000
+--- a/app/src/main/java/com/standoffcv/monitor/ThermalMonitor.kt
++++ /dev/null
+@@ -1,191 +0,0 @@
+-package com.standoffcv.monitor
+-
+-import android.util.Log
+-import java.io.File
+-import java.util.Locale
+-import java.util.concurrent.Executors
+-import kotlin.math.max
+-
+-/**
+- * Reads Android/Linux thermal zones from /sys/class/thermal.
+- *
+- * OnePlus 15 / OP611FL1 observed thermal names:
+- * - CPU: cpu-*, cpullc-*
+- * - NPU/DSP/AI fabric candidates: qmx-*, nsphvx-*, nsphmx-*
+- * - GPU: gpuss-*
+- * - device/body: sys-therm-*, shell_*, board_temp, battery
+- *
+- * Important: thermal zone names are vendor-specific. Values are read only if Android allows it.
+- *
+- * Чтение файлов ушло в отдельный поток: раньше getStatusText() дёргалась из
+- * потока детекции и блокировала конвейер на несколько миллисекунд раз в секунду.
+- */
+-class ThermalMonitor {
+-
+-    private data class Zone(
+-        val type: String,
+-        val tempC: Float
+-    )
+-
+-    @Volatile
+-    private var cachedText: String = "TMP loading..."
+-
+-    private val executor = Executors.newSingleThreadExecutor { runnable ->
+-        Thread(runnable, "StandoffCV-Thermal").apply {
+-            isDaemon = true
+-            priority = Thread.MIN_PRIORITY
+-        }
+-    }
+-
+-    init {
+-        executor.execute {
+-            while (!Thread.currentThread().isInterrupted) {
+-                try {
+-                    refresh()
+-                } catch (e: Exception) {
+-                    Log.w("ThermalMonitor", "Не удалось прочитать thermal zones", e)
+-                }
+-                try {
+-                    Thread.sleep(1000L)
+-                } catch (e: InterruptedException) {
+-                    Thread.currentThread().interrupt()
+-                    break
+-                }
+-            }
+-        }
+-    }
+-
+-    /** Кэшированное значение — без файлового ввода-вывода, можно звать из любого потока. */
+-    fun getStatusText(): String = cachedText
+-
+-    /** Синхронное чтение — только для отладочных экранов, не из конвейера детекции. */
+-    fun getRawZonesText(maxZones: Int = 12): String {
+-        val zones = readThermalZones()
+-            .sortedByDescending { it.tempC }
+-            .take(maxZones)
+-        if (zones.isEmpty()) return "No thermal zones"
+-        return zones.joinToString("\n") { "${it.type}: ${fmt(it.tempC)}" }
+-    }
+-
+-    fun shutdown() {
+-        executor.shutdownNow()
+-    }
+-
+-    private fun refresh() {
+-        val zones = readThermalZones()
+-        if (zones.isEmpty()) {
+-            cachedText = "TMP unavailable"
+-            return
+-        }
+-
+-        val cpu = pickMax(zones) { type -> isCpuZone(type) }
+-        val npu = pickMax(zones) { type -> isNpuDspZone(type) }
+-        val gpu = pickMax(zones) { type -> isGpuZone(type) }
+-        val body = pickMax(zones) { type -> isBodyZone(type) }
+-
+-        cachedText = buildString {
+-            append("TMP")
+-            append(" CPU:").append(fmt(cpu))
+-            append(" NPU/DSP:").append(fmt(npu))
+-            append(" GPU:").append(fmt(gpu))
+-            append(" BODY:").append(fmt(body))
+-        }
+-    }
+-
+-    private fun isCpuZone(type: String): Boolean {
+-        return type.contains("cpu") ||
+-                type.contains("cpullc") ||
+-                type.contains("cluster") ||
+-                type.contains("little") ||
+-                type.contains("big") ||
+-                type.contains("gold") ||
+-                type.contains("silver") ||
+-                type.contains("prime")
+-    }
+-
+-    private fun isNpuDspZone(type: String): Boolean {
+-        return type.contains("npu") ||
+-                type.contains("ai") ||
+-                type.contains("aip") ||
+-                type.contains("htp") ||
+-                type.contains("hexagon") ||
+-                type.contains("dsp") ||
+-                type.contains("cdsp") ||
+-                type.contains("adsp") ||
+-                type.contains("q6") ||
+-                type.contains("nn") ||
+-                // OnePlus 15 / Snapdragon thermal names seen from your dump:
+-                // qmx = Qualcomm matrix/interconnect/AI fabric candidate
+-                // nsphvx/nsphmx = neural/signal/Hexagon-vector/matrix candidates
+-                type.contains("qmx") ||
+-                type.contains("nsphvx") ||
+-                type.contains("nsphmx")
+-    }
+-
+-    private fun isGpuZone(type: String): Boolean {
+-        return type.contains("gpu") ||
+-                type.contains("gpuss") ||
+-                type.contains("adreno")
+-    }
+-
+-    private fun isBodyZone(type: String): Boolean {
+-        return type.contains("sys-therm") ||
+-                type.contains("shell") ||
+-                type.contains("board") ||
+-                type.contains("battery") ||
+-                type.contains("pmh") ||
+-                type.contains("pmr") ||
+-                type.contains("pmic") ||
+-                type.contains("skin")
+-    }
+-
+-    private fun readThermalZones(): List<Zone> {
+-        val root = File("/sys/class/thermal")
+-        val dirs = root.listFiles { file -> file.isDirectory && file.name.startsWith("thermal_zone") }
+-            ?: return emptyList()
+-
+-        val result = mutableListOf<Zone>()
+-        for (dir in dirs) {
+-            try {
+-                val type = File(dir, "type").readText().trim()
+-                val rawText = File(dir, "temp").readText().trim()
+-                val raw = rawText.toFloatOrNull() ?: continue
+-                val temp = normalizeTemp(raw)
+-
+-                // Filter impossible or placeholder values:
+-                // -273C is often an unavailable modem/mmWave sensor.
+-                // 0C often means disabled bcl/vbat level sensor, not real temperature.
+-                if (temp in 1f..130f) {
+-                    result.add(Zone(type, temp))
+-                }
+-            } catch (_: Exception) {
+-                // Some zones are not readable by normal apps.
+-            }
+-        }
+-        return result
+-    }
+-
+-    private fun normalizeTemp(raw: Float): Float {
+-        return when {
+-            raw > 10000f -> raw / 1000f
+-            raw > 1000f -> raw / 100f
+-            raw > 100f -> raw / 10f
+-            else -> raw
+-        }
+-    }
+-
+-    private fun pickMax(zones: List<Zone>, predicate: (String) -> Boolean): Float? {
+-        var best: Float? = null
+-        for (zone in zones) {
+-            val type = zone.type.lowercase(Locale.US)
+-            if (predicate(type)) {
+-                best = if (best == null) zone.tempC else max(best, zone.tempC)
+-            }
+-        }
+-        return best
+-    }
+-
+-    private fun fmt(value: Float?): String {
+-        return if (value == null) "--" else String.format(Locale.US, "%.1f°C", value)
+-    }
+-}
+diff --git a/app/src/main/java/com/standoffcv/overlay/OverlayService.kt b/app/src/main/java/com/standoffcv/overlay/OverlayService.kt
+index 6a7cbfe..c14a778 100644
+--- a/app/src/main/java/com/standoffcv/overlay/OverlayService.kt
++++ b/app/src/main/java/com/standoffcv/overlay/OverlayService.kt
+@@ -29,7 +29,6 @@ import com.standoffcv.MainActivity
+ import com.standoffcv.R
+ import com.standoffcv.detection.FrameBuffer
+ import com.standoffcv.detection.YoloDetector
+-import com.standoffcv.monitor.ThermalMonitor
+ import java.util.concurrent.atomic.AtomicBoolean
+ import kotlin.math.max
+ import kotlin.math.min
+@@ -58,7 +57,6 @@ class OverlayService : Service() {
+     private var imageReader: ImageReader? = null
+ 
+     private var yoloDetector: YoloDetector? = null
+-    private val thermalMonitor = ThermalMonitor()
+ 
+     private var workerThread: HandlerThread? = null
+     private var workerHandler: Handler? = null
+@@ -227,11 +225,10 @@ class OverlayService : Service() {
+ 
+                 val detections = detector.detectFrame(frame)
+                 val teamStatus = detector.getTeamDebugText()
+-                val performanceText = "${detector.getLastPerformanceText()}  det:${detections.size}"
+-                val thermalText = thermalMonitor.getStatusText()
++                val performanceText = detector.getLastPerformanceText()
+ 
+                 overlayView?.post {
+-                    overlayView?.updateDetections(detections, teamStatus, performanceText, thermalText)
++                    overlayView?.updateDetections(detections, teamStatus, performanceText)
+                 }
+             } catch (e: Exception) {
+                 Log.e(TAG, "Detection error", e)
+@@ -338,8 +335,6 @@ class OverlayService : Service() {
+         try { yoloDetector?.close() } catch (_: Exception) {}
+         yoloDetector = null
+ 
+-        thermalMonitor.shutdown()
+-
+         workerThread?.quitSafely()
+         workerThread = null
+         workerHandler = null
+diff --git a/app/src/main/java/com/standoffcv/overlay/OverlayView.kt b/app/src/main/java/com/standoffcv/overlay/OverlayView.kt
+index 3bfef2b..a8dbacf 100644
+--- a/app/src/main/java/com/standoffcv/overlay/OverlayView.kt
++++ b/app/src/main/java/com/standoffcv/overlay/OverlayView.kt
+@@ -62,26 +62,21 @@ class OverlayView(context: Context) : View(context) {
+ 
+     private var renderItems: List<RenderItem> = emptyList()
+     private var teamStatusText: String = "HUD team: --"
+-    private var performanceText: String = "AI --"
+-    private var thermalText: String = "TMP --"
++    private var performanceLines: List<String> = listOf("AI --")
+ 
+     private var teamStatusWidth = 0f
+     private var performanceWidth = 0f
+-    private var thermalWidth = 0f
+ 
+     fun updateDetections(
+         newDetections: List<DetectionResult>,
+         newTeamStatusText: String = teamStatusText,
+-        newPerformanceText: String = performanceText,
+-        newThermalText: String = thermalText
++        newPerformanceText: String = performanceLines.joinToString("\n")
+     ) {
+         teamStatusText = newTeamStatusText
+-        performanceText = newPerformanceText
+-        thermalText = newThermalText
++        performanceLines = newPerformanceText.split('\n')
+ 
+         teamStatusWidth = statusPaint.measureText(teamStatusText)
+-        performanceWidth = statusPaint.measureText(performanceText)
+-        thermalWidth = statusPaint.measureText(thermalText)
++        performanceWidth = performanceLines.maxOfOrNull { statusPaint.measureText(it) } ?: 0f
+ 
+         // DetectionResult хранит координаты в долях 0.0..1.0, НЕ в процентах 0..100.
+         renderItems = newDetections.map { det ->
+@@ -105,7 +100,6 @@ class OverlayView(context: Context) : View(context) {
+ 
+         drawTeamStatus(canvas)
+         drawPerformanceStatus(canvas)
+-        drawThermalStatus(canvas)
+         drawHudRoiDebug(canvas)
+ 
+         val viewWidth = width.toFloat()
+@@ -143,25 +137,20 @@ class OverlayView(context: Context) : View(context) {
+ 
+     private fun drawPerformanceStatus(canvas: Canvas) {
+         val x = 14f
+-        val y = 76f
++        var y = 76f
++        val lineHeight = 36f
++        val lastBaseline = y + (performanceLines.size - 1) * lineHeight
+ 
+         bgPaint.color = Color.argb(175, 0, 0, 0)
+-        canvas.drawRect(6f, 44f, x + performanceWidth + 14f, y + 14f, bgPaint)
++        canvas.drawRect(6f, 44f, x + performanceWidth + 14f, lastBaseline + 14f, bgPaint)
+ 
+         statusPaint.color = Color.rgb(120, 255, 180)
+-        canvas.drawText(performanceText, x, y, statusPaint)
++        for (line in performanceLines) {
++            canvas.drawText(line, x, y, statusPaint)
++            y += lineHeight
++        }
+     }
+ 
+-    private fun drawThermalStatus(canvas: Canvas) {
+-        val x = 14f
+-        val y = 114f
+-
+-        bgPaint.color = Color.argb(175, 0, 0, 0)
+-        canvas.drawRect(6f, 82f, x + thermalWidth + 14f, y + 14f, bgPaint)
+-
+-        statusPaint.color = Color.rgb(255, 210, 120)
+-        canvas.drawText(thermalText, x, y, statusPaint)
+-    }
+ 
+     private fun drawHudRoiDebug(canvas: Canvas) {
+         // Показывает, какую зону снизу экрана приложение проверяет как HUD-полоску команды.
+diff --git a/native/core/pipeline.cpp b/native/core/pipeline.cpp
+index 33f6a1d..dc99ab0 100644
+--- a/native/core/pipeline.cpp
++++ b/native/core/pipeline.cpp
+@@ -232,7 +232,8 @@ void NmsPerClass(std::vector<RawDetection>* dets, float threshold) {
+ }  // namespace
+ 
+ void ParseAndNms(const float* output, int dim1, int dim2, const LetterboxPlan& plan, int orig_w,
+-                 int orig_h, const DetectParams& params, std::vector<RawDetection>* out) {
++                 int orig_h, const DetectParams& params, std::vector<RawDetection>* out,
++                 ParseStats* stats) {
+   out->clear();
+   if (output == nullptr || dim1 <= 0 || dim2 <= 0) return;
+ 
+@@ -254,9 +255,39 @@ void ParseAndNms(const float* output, int dim1, int dim2, const LetterboxPlan& p
+   // детекции: иначе крошечный бокс у левого верхнего угла в пиксельном
+   // пространстве был бы ошибочно умножен на 640.
+   constexpr int kCoordProbeAnchors = 64;
+-  auto coord_scale = [&](float sample_max) {
+-    return sample_max <= 2.f ? static_cast<float>(dst_w) : 1.f;
++  constexpr float kDiagLowConf = 0.05f;
++
++  // Единицы координат определяем по МЕДИАНЕ модулей выборки анкеров, а не по
++  // максимуму: DFL-выход даёт редкие выбросы в десятки, и один такой выброс
++  // переключал весь кадр в «пиксельный» режим — нормированные боксы
++  // схлопывались в точку и отсеивались (вечный det:0).
++  // Медиана по всем значениям тоже не годится: у разреженного выхода
++  // большинство анкеров нулевые и медиана уезжает в 0.
++  struct CoordScale {
++    float scale = 1.f;
++    float median = 0.f;
+   };
++  auto coord_scale_from = [&](std::vector<float>& mags) -> CoordScale {
++    std::vector<float> nonzero;
++    nonzero.reserve(mags.size());
++    for (float v : mags) {
++      if (v > 1e-6f) nonzero.push_back(v);
++    }
++    CoordScale result;
++    if (nonzero.empty()) {
++      result.scale = static_cast<float>(dst_w);
++      result.median = 0.f;
++      return result;
++    }
++    const size_t mid = nonzero.size() / 2;
++    std::nth_element(nonzero.begin(), nonzero.begin() + static_cast<long>(mid), nonzero.end());
++    result.median = nonzero[mid];
++    result.scale = result.median <= 2.f ? static_cast<float>(dst_w) : 1.f;
++    return result;
++  };
++  CoordScale cs;
++  float diag_max_score = 0.f;
++  int diag_candidates = 0;
+ 
+   auto add = [&](float raw_cx, float raw_cy, float raw_w, float raw_h, float confidence,
+                  int class_id, bool custom4, float scale_coord) {
+@@ -305,15 +336,17 @@ void ParseAndNms(const float* output, int dim1, int dim2, const LetterboxPlan& p
+     if (num_classes <= 0) return;
+     const bool custom4 = (num_classes == 4);
+ 
+-    float sample_max = 0.f;
++    std::vector<float> mags;
+     const int probe = std::min(anchors, kCoordProbeAnchors);
++    mags.reserve(static_cast<size_t>(probe) * 4);
+     for (int i = 0; i < probe; ++i) {
+-      sample_max = std::max(sample_max, std::fabs(output[i]));
+-      sample_max = std::max(sample_max, std::fabs(output[static_cast<size_t>(anchors) + i]));
+-      sample_max = std::max(sample_max, std::fabs(output[static_cast<size_t>(2 * anchors) + i]));
+-      sample_max = std::max(sample_max, std::fabs(output[static_cast<size_t>(3 * anchors) + i]));
++      mags.push_back(std::fabs(output[i]));
++      mags.push_back(std::fabs(output[static_cast<size_t>(anchors) + i]));
++      mags.push_back(std::fabs(output[static_cast<size_t>(2 * anchors) + i]));
++      mags.push_back(std::fabs(output[static_cast<size_t>(3 * anchors) + i]));
+     }
+-    const float scale_coord = coord_scale(sample_max);
++    cs = coord_scale_from(mags);
++    const float scale_coord = cs.scale;
+ 
+     for (int i = 0; i < anchors; ++i) {
+       const float cx = output[i];
+@@ -330,6 +363,8 @@ void ParseAndNms(const float* output, int dim1, int dim2, const LetterboxPlan& p
+           best_class = c;
+         }
+       }
++      if (best_score > diag_max_score) diag_max_score = best_score;
++      if (best_score >= kDiagLowConf) ++diag_candidates;
+       if (best_score < params.conf_threshold) continue;
+ 
+       add(cx, cy, w, h, best_score, best_class, custom4, scale_coord);
+@@ -343,16 +378,18 @@ void ParseAndNms(const float* output, int dim1, int dim2, const LetterboxPlan& p
+     const bool custom_v5 = (attrs == 9);
+     const bool custom_no_obj = (attrs == 8);
+ 
+-    float sample_max = 0.f;
++    std::vector<float> mags;
+     const int probe = std::min(anchors, kCoordProbeAnchors);
++    mags.reserve(static_cast<size_t>(probe) * 4);
+     for (int i = 0; i < probe; ++i) {
+       const float* row = output + static_cast<size_t>(i) * attrs;
+-      sample_max = std::max(sample_max, std::fabs(row[0]));
+-      sample_max = std::max(sample_max, std::fabs(row[1]));
+-      sample_max = std::max(sample_max, std::fabs(row[2]));
+-      sample_max = std::max(sample_max, std::fabs(row[3]));
++      mags.push_back(std::fabs(row[0]));
++      mags.push_back(std::fabs(row[1]));
++      mags.push_back(std::fabs(row[2]));
++      mags.push_back(std::fabs(row[3]));
+     }
+-    const float scale_coord = coord_scale(sample_max);
++    cs = coord_scale_from(mags);
++    const float scale_coord = cs.scale;
+ 
+     for (int i = 0; i < anchors; ++i) {
+       const float* row = output + static_cast<size_t>(i) * attrs;
+@@ -396,12 +433,21 @@ void ParseAndNms(const float* output, int dim1, int dim2, const LetterboxPlan& p
+         }
+       }
+ 
++      if (confidence > diag_max_score) diag_max_score = confidence;
++      if (confidence >= kDiagLowConf) ++diag_candidates;
+       if (confidence < params.conf_threshold) continue;
+ 
+       add(cx, cy, w, h, confidence, best_class, custom4, scale_coord);
+     }
+   }
+ 
++  if (stats != nullptr) {
++    stats->max_score = diag_max_score;
++    stats->candidates = diag_candidates;
++    stats->coord_median = cs.median;
++    stats->raw_count = static_cast<int>(raw.size());
++  }
++
+   if (static_cast<int>(raw.size()) > params.max_candidates) {
+     // Оставляем самые уверенные.
+     std::stable_sort(raw.begin(), raw.end(),
+diff --git a/native/core/pipeline.h b/native/core/pipeline.h
+index a41ae62..b84e641 100644
+--- a/native/core/pipeline.h
++++ b/native/core/pipeline.h
+@@ -91,12 +91,21 @@ struct DetectParams {
+   int max_candidates = 1024;  // защита от вырожденных выходов модели
+ };
+ 
++// Диагностика разбора: позволяет увидеть, что модель отдала, даже когда
++// после порога не осталось ни одной детекции.
++struct ParseStats {
++  float max_score = 0.f;     // лучшая оценка класса до порога
++  int candidates = 0;        // анкеров с оценкой >= kDiagLowConf
++  float coord_median = 0.f;  // медиана |cx,cy,w,h| по ненулевым (единицы координат)
++  int raw_count = 0;         // боксов после порога, до NMS
++};
++
+ // Разбирает выход YOLO и сразу делает NMS (по классам, как в оригинале).
+ // Поддерживает [1, attrs, anchors] и [1, anchors, attrs], COCO и 4-класную
+ // кастомную модель — та же логика, что была в Kotlin.
+ void ParseAndNms(const float* output, int dim1, int dim2, const LetterboxPlan& plan,
+                  int orig_w, int orig_h, const DetectParams& params,
+-                 std::vector<RawDetection>* out);
++                 std::vector<RawDetection>* out, ParseStats* stats = nullptr);
+ 
+ // Средний цвет прямоугольника кадра (доли 0..1). Для HUD-полоски команды.
+ bool AverageColorInRegion(const FrameView& frame, float left_frac, float top_frac,
