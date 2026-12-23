@@ -58,8 +58,10 @@ def export_qnn(model_pt: Path, data_yaml: Path, imgsz: int = 960, htp_gen: str =
     old_ir = m.ir_version
     m.ir_version = 13
     orig_props = len(m.metadata_props)
-    m.metadata_props = [p for p in m.metadata_props if not p.key.startswith("ep_compatibility_info")]
-    removed = orig_props - len(m.metadata_props)
+    to_remove = [i for i, p in enumerate(m.metadata_props) if "compatibility" in p.key.lower()]
+    for i in reversed(to_remove):
+        del m.metadata_props[i]
+    removed = len(to_remove)
     onnx.save(m, str(qnn_path))
     print(f"  [+] Заголовок обновлен: IR {old_ir} -> IR 13")
     print(f"  [+] Удалены preflight метки несовместимости (удалено записей: {removed})")
