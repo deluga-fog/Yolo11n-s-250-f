@@ -67,7 +67,8 @@ def parse_model_list(model_arg: str):
 
 def train_single_model(model_path: str, data: str, imgsz: int, epochs: int,
                        patience: int, batch: int, name_prefix: str,
-                       multi_scale: bool = False) -> Path:
+                       multi_scale: bool = False, cache: str = "ram",
+                       workers: int = 4) -> Path:
     base_name = Path(model_path).stem
     run_name = f"{name_prefix}_{base_name}_{imgsz}"
 
@@ -97,6 +98,8 @@ def train_single_model(model_path: str, data: str, imgsz: int, epochs: int,
         multi_scale=multi_scale,
         cos_lr=True,
         close_mosaic=10,
+        cache=cache,
+        workers=workers,
         project="runs",
         name=run_name,
     )
@@ -120,12 +123,15 @@ def main():
     p.add_argument("--patience", type=int, default=30, help="early stopping (эпох без улучшений)")
     p.add_argument("--multi_scale", action="store_true", help="мультимасштабное обучение (+/- 50% размера)")
     p.add_argument("--name", default="cs_v2", help="префикс имени прогона")
+    p.add_argument("--cache", default="ram", help="кэширование датасета в ОЗУ: ram, disk, false")
+    p.add_argument("--workers", type=int, default=4, help="число воркеров DataLoader (по умолчанию 4 под ядра i7)")
     args = p.parse_args()
 
     models_to_train = parse_model_list(args.model)
     print(f"Список моделей для обучения: {', '.join(models_to_train)}")
     print(f"Разрешение входного изображения (imgsz): {args.imgsz}")
     print(f"Multi-scale: {args.multi_scale}")
+    print(f"Кэш в ОЗУ: {args.cache} | Воркеры: {args.workers}")
 
     trained_bests = []
     for m in models_to_train:
@@ -138,6 +144,8 @@ def main():
             batch=args.batch,
             name_prefix=args.name,
             multi_scale=args.multi_scale,
+            cache=args.cache,
+            workers=args.workers,
         )
         trained_bests.append(best_path)
 
