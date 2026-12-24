@@ -34,7 +34,7 @@ class YoloDetector(
     context: Context,
     private val modelName: String = "yolo11n_int8.tflite",
     private val inputSize: Int = 640,
-    private val confThreshold: Float = 0.30f),
+    private val confThreshold: Float = 0.30f,
     private val nmsThreshold: Float = 0.45f,
     /**
      * Позволяет собрать детектор на конкретном бэкенде, минуя настройки.
@@ -107,6 +107,9 @@ class YoloDetector(
     @Volatile private var qnnHudB = 0f
 
     @Volatile private var framesProcessed: Long = 0L
+    private var isChannelsFirst = false
+    private var isOutputChannelsFirst = true
+    private var qnnInputShape = longArrayOf(1, 960, 960, 3)
 
     @Volatile
     private var backendName: String = "CPU"
@@ -215,7 +218,6 @@ class YoloDetector(
                 val qnnDevices = env.epDevices.filter { it.epName == QNN_PROVIDER_NAME }
                 if (qnnDevices.isEmpty()) throw IllegalStateException("ONNX Runtime не обнаружил QNN-устройство")
                 options.addExecutionProvider(qnnDevices, mapOf("backend_path" to "libQnnHtp.so"))
-                options.addConfigEntry("session.disable_cpu_ep_fallback", "1")
                 val session = env.createSession(modelFile.absolutePath, options)
                 createdSession = session
                 val inputName = session.inputNames.firstOrNull() ?: error("Нет входного тензора")
@@ -225,12 +227,27 @@ class YoloDetector(
                 require(inputInfo.type == OnnxJavaType.FLOAT && outputInfo.type == OnnxJavaType.FLOAT) {
                     "Ожидались Float32 тензоры; input=${inputInfo.type}, output=${outputInfo.type}"
                 }
-                require(inputInfo.shape.contentEquals(longArrayOf(1, 960, 960, 3))) {
-                    "Неожиданная форма входа: ${inputInfo.shape.contentToString()}"
+                val inShape = inputInfo.shape
+                val isNchw = inShape.size == 4 && (inShape[0] == 1L || inShape[0] == -1L) &&
+                    inShape[1] == 3L && inShape[2] == 960L && inShape[3] == 960L
+                val isNhwc = inShape.size == 4 && (inShape[0] == 1L || inShape[0] == -1L) &&
+                    inShape[1] == 960L && inShape[2] == 960L && inShape[3] == 3L
+                require(isNchw || isNhwc) {
+                    "Неожиданная форма входа: ${inShape.contentToString()} (ожидалась [1, 3, 960, 960] или [1, 960, 960, 3])"
                 }
-                require(outputInfo.shape.contentEquals(longArrayOf(1, 8, 18900))) {
-                    "Неожиданная форма выхода: ${outputInfo.shape.contentToString()}"
+                isChannelsFirst = isNchw
+                qnnInputShape = if (isChannelsFirst) longArrayOf(1, 3, 960, 960) else longArrayOf(1, 960, 960, 3)
+
+                val outShape = outputInfo.shape
+                val isOutChFirst = outShape.size == 3 && (outShape[0] == 1L || outShape[0] == -1L) &&
+                    outShape[1] == 8L && outShape[2] == 18900L
+                val isOutChLast = outShape.size == 3 && (outShape[0] == 1L || outShape[0] == -1L) &&
+                    outShape[1] == 18900L && outShape[2] == 8L
+                require(isOutChFirst || isOutChLast) {
+                    "Неожиданная форма выхода: ${outShape.contentToString()} (ожидалась [1, 8, 18900] или [1, 18900, 8])"
                 }
+                isOutputChannelsFirst = isOutChFirst
+
                 val floatBuffer = ByteBuffer.allocateDirect(960 * 960 * 3 * 4)
                     .order(ByteOrder.nativeOrder()).asFloatBuffer()
                 val pixels = IntArray(960 * 960)
@@ -241,8 +258,8 @@ class YoloDetector(
                 qnnOutputName = outputName
                 qnnInputFloats = floatBuffer
                 scaledPixels = pixels
-                backendName = "QNN-HTP/EPContext"
-                Log.i(TAG, "QNN session ready: input=$inputName ${inputInfo.shape.contentToString()}, output=$outputName ${outputInfo.shape.contentToString()}")
+                backendName = "QNN-HTP"
+                Log.i(TAG, "QNN session ready: input=$inputName ${inShape.contentToString()} (${if (isChannelsFirst) "NCHW" else "NHWC"}), output=$outputName ${outShape.contentToString()}")
             } catch (e: Throwable) {
                 try { createdSession?.close() } catch (_: Throwable) {}
                 try { options.close() } catch (_: Throwable) {}
@@ -251,7 +268,7 @@ class YoloDetector(
         } catch (e: Throwable) {
             qnnInitError = "${e.javaClass.simpleName}: ${e.message ?: "ошибка инициализации QNN"}"
             backendName = "QNN-HTP ERROR"
-            Log.e(TAG, "QNN HTP init failed; CPU fallback disabled", e)
+            Log.e(TAG, "QNN HTP init failed", e)
         }
     }
 
@@ -348,7 +365,7 @@ class YoloDetector(
         val preMs = elapsed(preStart)
 
         val inferStart = System.nanoTime()
-        val input = OnnxTensor.createTensor(env, qnnInputFloats ?: return emptyList(), longArrayOf(1, 960, 960, 3))
+        val input = OnnxTensor.createTensor(env, qnnInputFloats ?: return emptyList(), qnnInputShape)
         val output = try {
             input.use {
                 session.run(mapOf(inputName to input)).use { result ->
@@ -362,7 +379,7 @@ class YoloDetector(
             val now = SystemClock.elapsedRealtime()
             if (now - lastQnnErrorLogMs >= 5000L) {
                 lastQnnErrorLogMs = now
-                Log.e(TAG, "QNN HTP inference failed; CPU fallback is disabled", e)
+                Log.e(TAG, "QNN HTP inference failed", e)
             }
             return emptyList()
         }
@@ -421,12 +438,24 @@ class YoloDetector(
         target.getPixels(scaledPixels, 0, 960, 0, 0, 960, 960)
         val floats = qnnInputFloats ?: error("FloatBuffer QNN не создан")
         floats.clear()
-        for (pixel in scaledPixels) {
-            floats.put(((pixel shr 16) and 255) / 255f)
-            floats.put(((pixel shr 8) and 255) / 255f)
-            floats.put((pixel and 255) / 255f)
+        if (isChannelsFirst) {
+            val count = 960 * 960
+            for (i in 0 until count) {
+                val p = scaledPixels[i]
+                floats.put(i, ((p shr 16) and 255) / 255f)
+                floats.put(count + i, ((p shr 8) and 255) / 255f)
+                floats.put(count * 2 + i, (p and 255) / 255f)
+            }
+            floats.position(0)
+            floats.limit(count * 3)
+        } else {
+            for (pixel in scaledPixels) {
+                floats.put(((pixel shr 16) and 255) / 255f)
+                floats.put(((pixel shr 8) and 255) / 255f)
+                floats.put((pixel and 255) / 255f)
+            }
+            floats.flip()
         }
-        floats.flip()
     }
 
     private fun ensureSourceBitmap(width: Int, height: Int): Bitmap {
@@ -449,22 +478,43 @@ class YoloDetector(
         val anchors = 18900
         require(output.capacity() >= 8 * anchors) { "Короткий QNN output buffer: ${output.capacity()}" }
         val candidates = ArrayList<QnnCandidate>()
-        for (i in 0 until anchors) {
-            var classId = 0
-            var score = output.get(4 * anchors + i)
-            for (c in 1..3) {
-                val current = output.get((4 + c) * anchors + i)
-                if (current > score) { score = current; classId = c }
+        if (isOutputChannelsFirst) {
+            for (i in 0 until anchors) {
+                var classId = 0
+                var score = output.get(4 * anchors + i)
+                for (c in 1..3) {
+                    val current = output.get((4 + c) * anchors + i)
+                    if (current > score) { score = current; classId = c }
+                }
+                if (!score.isFinite() || score < confThreshold) continue
+                val cx = output.get(i); val cy = output.get(anchors + i)
+                val w = output.get(2 * anchors + i); val h = output.get(3 * anchors + i)
+                if (!cx.isFinite() || !cy.isFinite() || !w.isFinite() || !h.isFinite() || w <= 0f || h <= 0f) continue
+                val x1 = ((cx - w / 2f - letterboxPadX) / letterboxScale / width).coerceIn(0f, 1f)
+                val y1 = ((cy - h / 2f - letterboxPadY) / letterboxScale / height).coerceIn(0f, 1f)
+                val x2 = ((cx + w / 2f - letterboxPadX) / letterboxScale / width).coerceIn(0f, 1f)
+                val y2 = ((cy + h / 2f - letterboxPadY) / letterboxScale / height).coerceIn(0f, 1f)
+                if (x2 > x1 && y2 > y1) candidates.add(QnnCandidate(x1, y1, x2, y2, score, classId))
             }
-            if (!score.isFinite() || score < confThreshold) continue
-            val cx = output.get(i); val cy = output.get(anchors + i)
-            val w = output.get(2 * anchors + i); val h = output.get(3 * anchors + i)
-            if (!cx.isFinite() || !cy.isFinite() || !w.isFinite() || !h.isFinite() || w <= 0f || h <= 0f) continue
-            val x1 = ((cx - w / 2f - letterboxPadX) / letterboxScale / width).coerceIn(0f, 1f)
-            val y1 = ((cy - h / 2f - letterboxPadY) / letterboxScale / height).coerceIn(0f, 1f)
-            val x2 = ((cx + w / 2f - letterboxPadX) / letterboxScale / width).coerceIn(0f, 1f)
-            val y2 = ((cy + h / 2f - letterboxPadY) / letterboxScale / height).coerceIn(0f, 1f)
-            if (x2 > x1 && y2 > y1) candidates.add(QnnCandidate(x1, y1, x2, y2, score, classId))
+        } else {
+            for (i in 0 until anchors) {
+                val base = i * 8
+                var classId = 0
+                var score = output.get(base + 4)
+                for (c in 1..3) {
+                    val current = output.get(base + 4 + c)
+                    if (current > score) { score = current; classId = c }
+                }
+                if (!score.isFinite() || score < confThreshold) continue
+                val cx = output.get(base); val cy = output.get(base + 1)
+                val w = output.get(base + 2); val h = output.get(base + 3)
+                if (!cx.isFinite() || !cy.isFinite() || !w.isFinite() || !h.isFinite() || w <= 0f || h <= 0f) continue
+                val x1 = ((cx - w / 2f - letterboxPadX) / letterboxScale / width).coerceIn(0f, 1f)
+                val y1 = ((cy - h / 2f - letterboxPadY) / letterboxScale / height).coerceIn(0f, 1f)
+                val x2 = ((cx + w / 2f - letterboxPadX) / letterboxScale / width).coerceIn(0f, 1f)
+                val y2 = ((cy + h / 2f - letterboxPadY) / letterboxScale / height).coerceIn(0f, 1f)
+                if (x2 > x1 && y2 > y1) candidates.add(QnnCandidate(x1, y1, x2, y2, score, classId))
+            }
         }
         return candidates
     }
@@ -530,7 +580,8 @@ class YoloDetector(
         val inputBuffer = qnnInputFloats ?: return null
         if (iterations <= 0) return null
         return try {
-            val tensor = OnnxTensor.createTensor(env, inputBuffer, longArrayOf(1, 960, 960, 3))
+            inputBuffer.rewind()
+            val tensor = OnnxTensor.createTensor(env, inputBuffer, qnnInputShape)
             tensor.use {
                 repeat(3) { session.run(mapOf(inputName to tensor)).use { } }
                 val times = FloatArray(iterations)

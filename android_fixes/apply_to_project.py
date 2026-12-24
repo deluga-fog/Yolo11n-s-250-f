@@ -35,7 +35,8 @@ files = [
     'native/core/pipeline.cpp',
     'native/core/pipeline.h',
     'tools/apply_fixes.py',
-    'tools/patch_pipeline.py'
+    'tools/patch_pipeline.py',
+    'app/build.gradle'
 ]
 
 for rel in files:
