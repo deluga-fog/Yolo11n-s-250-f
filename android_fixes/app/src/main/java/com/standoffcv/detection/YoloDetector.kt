@@ -581,19 +581,55 @@ class YoloDetector(
     }
 
     private fun benchmarkQnnInference(iterations: Int): FloatArray? {
-        val session = ortSession ?: return null
-        val env = ortEnvironment ?: return null
-        val inputName = qnnInputName ?: return null
-        val outputName = qnnOutputName ?: return null
-        val inputBuffer = qnnInputFloats ?: return null
-        if (iterations <= 0) return null
+        Log.i(TAG, "benchmarkQnnInference: старт (iterations=$iterations)")
+        val session = ortSession ?: run {
+            val msg = "ortSession == null"
+            qnnInitError = msg
+            backendName = "QNN-HTP ERROR"
+            Log.e(TAG, "benchmarkQnnInference: $msg")
+            return null
+        }
+        val env = ortEnvironment ?: run {
+            val msg = "ortEnvironment == null"
+            qnnInitError = msg
+            backendName = "QNN-HTP ERROR"
+            Log.e(TAG, "benchmarkQnnInference: $msg")
+            return null
+        }
+        val inputName = qnnInputName ?: run {
+            val msg = "qnnInputName == null"
+            qnnInitError = msg
+            backendName = "QNN-HTP ERROR"
+            Log.e(TAG, "benchmarkQnnInference: $msg")
+            return null
+        }
+        val outputName = qnnOutputName ?: run {
+            val msg = "qnnOutputName == null"
+            qnnInitError = msg
+            backendName = "QNN-HTP ERROR"
+            Log.e(TAG, "benchmarkQnnInference: $msg")
+            return null
+        }
+        val inputBuffer = qnnInputFloats ?: run {
+            val msg = "qnnInputFloats == null"
+            qnnInitError = msg
+            backendName = "QNN-HTP ERROR"
+            Log.e(TAG, "benchmarkQnnInference: $msg")
+            return null
+        }
+        if (iterations <= 0) {
+            Log.e(TAG, "benchmarkQnnInference: iterations <= 0 ($iterations)")
+            return null
+        }
         return try {
             inputBuffer.rewind()
             val tensor = OnnxTensor.createTensor(env, inputBuffer, qnnInputShape)
             tensor.use {
+                Log.i(TAG, "benchmarkQnnInference: прогрев...")
                 repeat(2) {
                     session.run(mapOf(inputName to tensor), setOf(outputName)).use { }
                 }
+                Log.i(TAG, "benchmarkQnnInference: запуск $iterations итераций...")
                 val times = FloatArray(iterations)
                 for (i in 0 until iterations) {
                     val start = System.nanoTime()
@@ -604,6 +640,7 @@ class YoloDetector(
                 val avg = times.average().toFloat()
                 lastInferenceMs = avg.toDouble()
                 lastTotalMs = avg.toDouble()
+                Log.i(TAG, "benchmarkQnnInference: УСПЕХ! avg=$avg ms, min=${sorted.first()} ms, max=${sorted.last()} ms")
                 floatArrayOf(avg, sorted.first(), sorted.last())
             }
         } catch (e: Throwable) {
