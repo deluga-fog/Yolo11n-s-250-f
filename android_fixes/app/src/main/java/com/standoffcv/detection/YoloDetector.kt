@@ -217,7 +217,14 @@ class YoloDetector(
                 }
                 val qnnDevices = env.epDevices.filter { it.epName == QNN_PROVIDER_NAME }
                 if (qnnDevices.isEmpty()) throw IllegalStateException("ONNX Runtime не обнаружил QNN-устройство")
-                options.addExecutionProvider(qnnDevices, mapOf("backend_path" to "libQnnHtp.so"))
+                options.addExecutionProvider(
+                    qnnDevices,
+                    mapOf(
+                        "backend_path" to "libQnnHtp.so",
+                        "enable_htp_fp16_precision" to "1",
+                        "htp_performance_mode" to "burst"
+                    )
+                )
                 val session = env.createSession(modelFile.absolutePath, options)
                 createdSession = session
                 val inputName = session.inputNames.firstOrNull() ?: error("Нет входного тензора")
@@ -577,24 +584,33 @@ class YoloDetector(
         val session = ortSession ?: return null
         val env = ortEnvironment ?: return null
         val inputName = qnnInputName ?: return null
+        val outputName = qnnOutputName ?: return null
         val inputBuffer = qnnInputFloats ?: return null
         if (iterations <= 0) return null
         return try {
             inputBuffer.rewind()
             val tensor = OnnxTensor.createTensor(env, inputBuffer, qnnInputShape)
             tensor.use {
-                repeat(3) { session.run(mapOf(inputName to tensor)).use { } }
+                repeat(2) {
+                    session.run(mapOf(inputName to tensor), setOf(outputName)).use { }
+                }
                 val times = FloatArray(iterations)
                 for (i in 0 until iterations) {
                     val start = System.nanoTime()
-                    session.run(mapOf(inputName to tensor)).use { }
+                    session.run(mapOf(inputName to tensor), setOf(outputName)).use { }
                     times[i] = (System.nanoTime() - start) / 1_000_000f
                 }
                 val sorted = times.sorted()
-                floatArrayOf(times.average().toFloat(), sorted.first(), sorted.last())
+                val avg = times.average().toFloat()
+                lastInferenceMs = avg.toDouble()
+                lastTotalMs = avg.toDouble()
+                floatArrayOf(avg, sorted.first(), sorted.last())
             }
         } catch (e: Throwable) {
-            Log.e(TAG, "QNN benchmark failed; no CPU fallback", e)
+            val msg = "${e.javaClass.simpleName}: ${e.message ?: "ошибка NPU инференса"}"
+            qnnInitError = msg
+            backendName = "QNN-HTP ERROR"
+            Log.e(TAG, "QNN benchmark failed: $msg", e)
             null
         }
     }
@@ -636,7 +652,7 @@ class YoloDetector(
     }
 
     fun getLastPerformanceText(): String {
-        if (qnnMode && ortSession == null && qnnInitError != null) {
+        if (qnnMode && qnnInitError != null) {
             return "AI $backendName: $qnnInitError"
         }
         return "AI $backendName  pre:${lastPreprocessMs.toInt()}ms  " +
