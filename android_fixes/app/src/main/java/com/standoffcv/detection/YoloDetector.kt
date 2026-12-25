@@ -406,60 +406,99 @@ class YoloDetector(
     }
 
     private fun prepareQnnInput(frame: FrameBuffer) {
-        require(frame.rowStride > 0 && frame.rowStride >= (frame.width - 1) * frame.pixelStride + 4) {
-            "Некорректный rowStride=${frame.rowStride}"
-        }
-        val base = frame.data.position()
-        val lastByte = base.toLong() + (frame.height - 1L) * frame.rowStride +
-            (frame.width - 1L) * frame.pixelStride + 3L
-        require(lastByte < frame.data.limit().toLong()) { "Буфер короче размеров/stride кадра" }
-        val buffer = frame.data.duplicate()
-        val n = frame.width * frame.height
-        if (sourcePixels.size != n) sourcePixels = IntArray(n)
-        var out = 0
-        for (y in 0 until frame.height) {
-            var pos = base + y * frame.rowStride
-            for (x in 0 until frame.width) {
-                val r = buffer.get(pos).toInt() and 255
-                val g = buffer.get(pos + 1).toInt() and 255
-                val b = buffer.get(pos + 2).toInt() and 255
-                val a = buffer.get(pos + 3).toInt() and 255
-                sourcePixels[out++] = (a shl 24) or (r shl 16) or (g shl 8) or b
-                pos += frame.pixelStride
-            }
-        }
-        val src = ensureSourceBitmap(frame.width, frame.height)
-        src.setPixels(sourcePixels, 0, frame.width, 0, 0, frame.width, frame.height)
+        val width = frame.width
+        val height = frame.height
+        val rowStride = frame.rowStride
+        val pixelStride = frame.pixelStride
+        val data = frame.data
+        val base = data.position()
 
-        val scale = min(960f / frame.width, 960f / frame.height)
-        val w = frame.width * scale
-        val h = frame.height * scale
+        val scale = min(960f / width, 960f / height)
+        val w = (width * scale).toInt().coerceIn(1, 960)
+        val h = (height * scale).toInt().coerceIn(1, 960)
+        val padX = (960 - w) / 2
+        val padY = (960 - h) / 2
         letterboxScale = scale
-        letterboxPadX = (960f - w) * 0.5f
-        letterboxPadY = (960f - h) * 0.5f
-        val target = ensureLetterboxBitmap()
-        val canvas = letterboxCanvas ?: Canvas(target).also { letterboxCanvas = it }
-        canvas.drawColor(Color.rgb(114, 114, 114))
-        letterboxRect.set(letterboxPadX, letterboxPadY, letterboxPadX + w, letterboxPadY + h)
-        canvas.drawBitmap(src, null, letterboxRect, bitmapPaint)
-        target.getPixels(scaledPixels, 0, 960, 0, 0, 960, 960)
+        letterboxPadX = padX.toFloat()
+        letterboxPadY = padY.toFloat()
+
         val floats = qnnInputFloats ?: error("FloatBuffer QNN не создан")
         floats.clear()
+
+        val count = 960 * 960
+        val padGray = 114f / 255f
+
+        val srcX = IntArray(w)
+        for (dstX in 0 until w) {
+            srcX[dstX] = ((dstX / scale).toInt()).coerceIn(0, width - 1)
+        }
+
         if (isChannelsFirst) {
-            val count = 960 * 960
-            for (i in 0 until count) {
-                val p = scaledPixels[i]
-                floats.put(i, ((p shr 16) and 255) / 255f)
-                floats.put(count + i, ((p shr 8) and 255) / 255f)
-                floats.put(count * 2 + i, (p and 255) / 255f)
+            val planeR = 0
+            val planeG = count
+            val planeB = count * 2
+
+            for (y in 0 until 960) {
+                val rowOffset = y * 960
+                if (y < padY || y >= padY + h) {
+                    for (x in 0 until 960) {
+                        val idx = rowOffset + x
+                        floats.put(planeR + idx, padGray)
+                        floats.put(planeG + idx, padGray)
+                        floats.put(planeB + idx, padGray)
+                    }
+                } else {
+                    val srcY = (((y - padY) / scale).toInt()).coerceIn(0, height - 1)
+                    val srcRowBase = base + srcY * rowStride
+                    for (x in 0 until 960) {
+                        val idx = rowOffset + x
+                        if (x < padX || x >= padX + w) {
+                            floats.put(planeR + idx, padGray)
+                            floats.put(planeG + idx, padGray)
+                            floats.put(planeB + idx, padGray)
+                        } else {
+                            val sx = srcX[x - padX]
+                            val pos = srcRowBase + sx * pixelStride
+                            val r = (data.get(pos).toInt() and 255) / 255f
+                            val g = (data.get(pos + 1).toInt() and 255) / 255f
+                            val b = (data.get(pos + 2).toInt() and 255) / 255f
+                            floats.put(planeR + idx, r)
+                            floats.put(planeG + idx, g)
+                            floats.put(planeB + idx, b)
+                        }
+                    }
+                }
             }
             floats.position(0)
             floats.limit(count * 3)
         } else {
-            for (pixel in scaledPixels) {
-                floats.put(((pixel shr 16) and 255) / 255f)
-                floats.put(((pixel shr 8) and 255) / 255f)
-                floats.put((pixel and 255) / 255f)
+            for (y in 0 until 960) {
+                if (y < padY || y >= padY + h) {
+                    for (x in 0 until 960) {
+                        floats.put(padGray)
+                        floats.put(padGray)
+                        floats.put(padGray)
+                    }
+                } else {
+                    val srcY = (((y - padY) / scale).toInt()).coerceIn(0, height - 1)
+                    val srcRowBase = base + srcY * rowStride
+                    for (x in 0 until 960) {
+                        if (x < padX || x >= padX + w) {
+                            floats.put(padGray)
+                            floats.put(padGray)
+                            floats.put(padGray)
+                        } else {
+                            val sx = srcX[x - padX]
+                            val pos = srcRowBase + sx * pixelStride
+                            val r = (data.get(pos).toInt() and 255) / 255f
+                            val g = (data.get(pos + 1).toInt() and 255) / 255f
+                            val b = (data.get(pos + 2).toInt() and 255) / 255f
+                            floats.put(r)
+                            floats.put(g)
+                            floats.put(b)
+                        }
+                    }
+                }
             }
             floats.flip()
         }
