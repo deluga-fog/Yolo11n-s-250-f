@@ -90,13 +90,6 @@ class YoloDetector(
     private var qnnInitError: String? = null
     private var qnnInputFloats: FloatBuffer? = null
 
-    private var sourceBitmap: Bitmap? = null
-    private var letterboxBitmap: Bitmap? = null
-    private var letterboxCanvas: Canvas? = null
-    private val letterboxRect = RectF()
-    private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
-    private var sourcePixels = IntArray(0)
-    private var scaledPixels = IntArray(0)
     private var letterboxScale = 1f
     private var letterboxPadX = 0f
     private var letterboxPadY = 0f
@@ -260,14 +253,12 @@ class YoloDetector(
 
                 val floatBuffer = ByteBuffer.allocateDirect(960 * 960 * 3 * 4)
                     .order(ByteOrder.nativeOrder()).asFloatBuffer()
-                val pixels = IntArray(960 * 960)
                 ortEnvironment = env
                 ortSession = session
                 ortSessionOptions = options
                 qnnInputName = inputName
                 qnnOutputName = outputName
                 qnnInputFloats = floatBuffer
-                scaledPixels = pixels
                 backendName = "QNN-HTP/JIT"
                 Log.i(TAG, "QNN session ready: input=$inputName ${inShape.contentToString()} (${if (isChannelsFirst) "NCHW" else "NHWC"}), output=$outputName ${outShape.contentToString()}")
             } catch (e: Throwable) {
@@ -544,22 +535,6 @@ class YoloDetector(
         }
     }
 
-    private fun ensureSourceBitmap(width: Int, height: Int): Bitmap {
-        val current = sourceBitmap
-        if (current != null && !current.isRecycled && current.width == width && current.height == height) return current
-        try { current?.recycle() } catch (_: Throwable) {}
-        return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
-            sourceBitmap = it
-            sourcePixels = IntArray(width * height)
-        }
-    }
-
-    private fun ensureLetterboxBitmap(): Bitmap {
-        val current = letterboxBitmap
-        if (current != null && !current.isRecycled) return current
-        return Bitmap.createBitmap(960, 960, Bitmap.Config.ARGB_8888).also { letterboxBitmap = it }
-    }
-
     private fun parseQnnOutput(output: FloatBuffer, width: Int, height: Int): List<QnnCandidate> {
         val anchors = 18900
         require(output.capacity() >= 8 * anchors) { "Короткий QNN output buffer: ${output.capacity()}" }
@@ -825,11 +800,6 @@ class YoloDetector(
         try { ortSessionOptions?.close() } catch (_: Throwable) {}
         ortSessionOptions = null
         qnnInputFloats = null
-        sourceBitmap?.let { try { it.recycle() } catch (_: Throwable) {} }
-        sourceBitmap = null
-        letterboxBitmap?.let { try { it.recycle() } catch (_: Throwable) {} }
-        letterboxBitmap = null
-        letterboxCanvas = null
         if (nativeHandle != 0L) {
             NativeBridge.nativeRelease(nativeHandle)
             nativeHandle = 0L
