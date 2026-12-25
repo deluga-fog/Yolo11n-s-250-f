@@ -110,6 +110,9 @@ class YoloDetector(
     private var isChannelsFirst = false
     private var isOutputChannelsFirst = true
     private var qnnInputShape = longArrayOf(1, 960, 960, 3)
+    private var rawInputFloats = FloatArray(960 * 960 * 3)
+    private var rowBuffer = ByteArray(0)
+    private var precalcSrcX = IntArray(960)
 
     @Volatile
     private var backendName: String = "CPU"
@@ -426,81 +429,118 @@ class YoloDetector(
         floats.clear()
 
         val count = 960 * 960
-        val padGray = 114f / 255f
-
-        val srcX = IntArray(w)
-        for (dstX in 0 until w) {
-            srcX[dstX] = ((dstX / scale).toInt()).coerceIn(0, width - 1)
+        val totalFloats = count * 3
+        if (rawInputFloats.size != totalFloats) {
+            rawInputFloats = FloatArray(totalFloats)
         }
+        val raw = rawInputFloats
+
+        val rowLen = width * pixelStride
+        if (rowBuffer.size < rowLen) {
+            rowBuffer = ByteArray(rowLen)
+        }
+        val rowBytes = rowBuffer
+
+        if (precalcSrcX.size < w) {
+            precalcSrcX = IntArray(w)
+        }
+        val srcX = precalcSrcX
+        for (dstX in 0 until w) {
+            srcX[dstX] = ((dstX / scale).toInt()).coerceIn(0, width - 1) * pixelStride
+        }
+
+        val padGray = 114f / 255f
+        val inv255 = 1f / 255f
 
         if (isChannelsFirst) {
             val planeR = 0
             val planeG = count
             val planeB = count * 2
 
-            for (y in 0 until 960) {
+            val topEnd = padY * 960
+            raw.fill(padGray, 0, topEnd)
+            raw.fill(padGray, planeG, planeG + topEnd)
+            raw.fill(padGray, planeB, planeB + topEnd)
+
+            var lastSrcY = -1
+            for (y in padY until padY + h) {
                 val rowOffset = y * 960
-                if (y < padY || y >= padY + h) {
-                    for (x in 0 until 960) {
-                        val idx = rowOffset + x
-                        floats.put(planeR + idx, padGray)
-                        floats.put(planeG + idx, padGray)
-                        floats.put(planeB + idx, padGray)
-                    }
-                } else {
-                    val srcY = (((y - padY) / scale).toInt()).coerceIn(0, height - 1)
-                    val srcRowBase = base + srcY * rowStride
-                    for (x in 0 until 960) {
-                        val idx = rowOffset + x
-                        if (x < padX || x >= padX + w) {
-                            floats.put(planeR + idx, padGray)
-                            floats.put(planeG + idx, padGray)
-                            floats.put(planeB + idx, padGray)
-                        } else {
-                            val sx = srcX[x - padX]
-                            val pos = srcRowBase + sx * pixelStride
-                            val r = (data.get(pos).toInt() and 255) / 255f
-                            val g = (data.get(pos + 1).toInt() and 255) / 255f
-                            val b = (data.get(pos + 2).toInt() and 255) / 255f
-                            floats.put(planeR + idx, r)
-                            floats.put(planeG + idx, g)
-                            floats.put(planeB + idx, b)
-                        }
-                    }
+                val srcY = (((y - padY) / scale).toInt()).coerceIn(0, height - 1)
+                if (srcY != lastSrcY) {
+                    data.position(base + srcY * rowStride)
+                    data.get(rowBytes, 0, rowLen)
+                    lastSrcY = srcY
+                }
+
+                for (x in 0 until padX) {
+                    val idx = rowOffset + x
+                    raw[planeR + idx] = padGray
+                    raw[planeG + idx] = padGray
+                    raw[planeB + idx] = padGray
+                }
+
+                for (x in 0 until w) {
+                    val idx = rowOffset + padX + x
+                    val pos = srcX[x]
+                    raw[planeR + idx] = (rowBytes[pos].toInt() and 255) * inv255
+                    raw[planeG + idx] = (rowBytes[pos + 1].toInt() and 255) * inv255
+                    raw[planeB + idx] = (rowBytes[pos + 2].toInt() and 255) * inv255
+                }
+
+                for (x in (padX + w) until 960) {
+                    val idx = rowOffset + x
+                    raw[planeR + idx] = padGray
+                    raw[planeG + idx] = padGray
+                    raw[planeB + idx] = padGray
                 }
             }
+
+            val bottomStart = (padY + h) * 960
+            raw.fill(padGray, bottomStart, count)
+            raw.fill(padGray, planeG + bottomStart, planeG + count)
+            raw.fill(padGray, planeB + bottomStart, planeB + count)
+
+            floats.put(raw, 0, totalFloats)
             floats.position(0)
-            floats.limit(count * 3)
+            floats.limit(totalFloats)
         } else {
+            var out = 0
+            var lastSrcY = -1
             for (y in 0 until 960) {
                 if (y < padY || y >= padY + h) {
                     for (x in 0 until 960) {
-                        floats.put(padGray)
-                        floats.put(padGray)
-                        floats.put(padGray)
+                        raw[out++] = padGray
+                        raw[out++] = padGray
+                        raw[out++] = padGray
                     }
                 } else {
                     val srcY = (((y - padY) / scale).toInt()).coerceIn(0, height - 1)
-                    val srcRowBase = base + srcY * rowStride
-                    for (x in 0 until 960) {
-                        if (x < padX || x >= padX + w) {
-                            floats.put(padGray)
-                            floats.put(padGray)
-                            floats.put(padGray)
-                        } else {
-                            val sx = srcX[x - padX]
-                            val pos = srcRowBase + sx * pixelStride
-                            val r = (data.get(pos).toInt() and 255) / 255f
-                            val g = (data.get(pos + 1).toInt() and 255) / 255f
-                            val b = (data.get(pos + 2).toInt() and 255) / 255f
-                            floats.put(r)
-                            floats.put(g)
-                            floats.put(b)
-                        }
+                    if (srcY != lastSrcY) {
+                        data.position(base + srcY * rowStride)
+                        data.get(rowBytes, 0, rowLen)
+                        lastSrcY = srcY
+                    }
+                    for (x in 0 until padX) {
+                        raw[out++] = padGray
+                        raw[out++] = padGray
+                        raw[out++] = padGray
+                    }
+                    for (x in 0 until w) {
+                        val pos = srcX[x]
+                        raw[out++] = (rowBytes[pos].toInt() and 255) * inv255
+                        raw[out++] = (rowBytes[pos + 1].toInt() and 255) * inv255
+                        raw[out++] = (rowBytes[pos + 2].toInt() and 255) * inv255
+                    }
+                    for (x in (padX + w) until 960) {
+                        raw[out++] = padGray
+                        raw[out++] = padGray
+                        raw[out++] = padGray
                     }
                 }
             }
-            floats.flip()
+            floats.put(raw, 0, totalFloats)
+            floats.position(0)
+            floats.limit(totalFloats)
         }
     }
 
