@@ -196,7 +196,7 @@ class YoloDetector(
     }
 
     private fun initializeQnn() {
-        backendName = "QNN-HTP"
+        backendName = "QNN-HTP/JIT"
         try {
             if (Build.VERSION.SDK_INT < 27) throw IllegalStateException("QNN HTP требует Android API 27+")
             val modelFile = ModelStore.materialize(appContext, modelName)
@@ -265,7 +265,7 @@ class YoloDetector(
                 qnnOutputName = outputName
                 qnnInputFloats = floatBuffer
                 scaledPixels = pixels
-                backendName = "QNN-HTP"
+                backendName = "QNN-HTP/JIT"
                 Log.i(TAG, "QNN session ready: input=$inputName ${inShape.contentToString()} (${if (isChannelsFirst) "NCHW" else "NHWC"}), output=$outputName ${outShape.contentToString()}")
             } catch (e: Throwable) {
                 try { createdSession?.close() } catch (_: Throwable) {}
