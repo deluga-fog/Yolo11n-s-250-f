@@ -375,7 +375,7 @@ class YoloDetector(
         val input = OnnxTensor.createTensor(env, qnnInputFloats ?: return emptyList(), qnnInputShape)
         val output = try {
             input.use {
-                session.run(mapOf(inputName to input)).use { result ->
+                session.run(mapOf(inputName to input), setOf(outputName)).use { result ->
                     val tensor = result.get(0) as? OnnxTensor ?: error("Выход $outputName не Tensor")
                     val values = tensor.floatBuffer ?: error("Выход $outputName не Float32")
                     values.rewind()
